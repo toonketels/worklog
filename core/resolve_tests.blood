@@ -1,0 +1,116 @@
+namespace worklog.core
+
+/// The ids of the first events of the blocks in the queue.
+priv fn queued(move sorted: Vec<Judged>, z: Zone, from: str, to: str) -> Vec<i64> fails { std.Malformed } {
+    [b.events[0].event.id for b in resolve_queue(hour_blocks(move sorted), z, Day.parse(from)?, Day.parse(to)?)]
+}
+
+priv fn judged_as(id: i64, when: str, move work: Work, basis: Basis) -> Judged fails { std.Malformed } {
+    Judged { attribution: .Some(Attribution { event_id: id, work, reason: "x", basis }), ..moment(id, when)? }
+}
+
+test "blocks without a decision that settles them are queued" {
+    provide { std.sys.SystemFs } {
+        let sorted: Vec<Judged> = [
+            moment(1, "08:00:00")?,
+            judged_as(2, "10:00:00", .Ticket("PROJ-1"), .Auto(.Low))?,
+            judged_as(3, "12:00:00", .Ticket("PROJ-2"), .Auto(.Med))?,
+            judged_as(4, "14:00:00", .Other, .Manual)?,
+            // One settled event is enough.
+            moment(5, "16:00:00")?,
+            judged_as(6, "16:10:00", .Ticket("PROJ-2"), .Auto(.High))?,
+        ]
+        assert queued(move sorted, utc()?, "2026-05-01", "2026-05-01")? == [1, 2]
+    }
+}
+
+test "the longest block comes first, then the earliest" {
+    provide { std.sys.SystemFs } {
+        let sorted: Vec<Judged> = [
+            moment(1, "08:00:00")?,
+            moment(2, "12:00:00")?,
+            moment(3, "2026-05-02T09:00:00Z")?,
+            moment(4, "2026-05-02T12:00:00Z")?,
+            moment(5, "2026-05-02T12:10:00Z")?,
+        ]
+        assert queued(move sorted, utc()?, "2026-05-01", "2026-05-02")? == [4, 1, 2, 3]
+    }
+}
+
+test "a block is queued under the local day it starts on" {
+    provide { std.sys.SystemFs } {
+        // The lead-in of event 1 starts at 23:15 in UTC, which is the next day in Berlin.
+        let night: Vec<Judged> = [moment(1, "23:30:00")?, moment(2, "2026-05-02T00:20:00Z")?]
+        let z = utc()?
+        assert queued(night.clone(), z, "2026-05-01", "2026-05-01")? == [1]
+        assert queued(night.clone(), z, "2026-05-02", "2026-05-02")? == []
+        assert queued(night.clone(), z, "2026-04-30", "2026-05-03")? == [1]
+        assert queued(night.clone(), z, "2026-04-29", "2026-04-30")? == []
+        let berlin = load("Europe/Berlin")?
+        assert queued(night.clone(), berlin, "2026-05-01", "2026-05-01")? == []
+        assert queued(night.clone(), berlin, "2026-05-02", "2026-05-02")? == [1]
+        // Just after midnight, the lead-in is on the day before.
+        assert queued([moment(3, "2026-05-02T00:05:00Z")?], z, "2026-05-01", "2026-05-01")? == [3]
+        let bs = resolve_queue(hour_blocks(move night), z, Day.parse("2026-05-01")?, Day.parse("2026-05-01")?)
+        assert [j.event.id for j in bs[0].events] == [1, 2]
+    }
+}
+
+test "the suggested ticket is the day's most frequent settled one" {
+    provide { std.sys.SystemFs } {
+        let z = utc()?
+        let day = Day.parse("2026-05-01")?
+        let events: Vec<Judged> = [
+            judged_as(1, "08:00:00", .Ticket("PROJ-2"), .Auto(.Med))?,
+            judged_as(2, "09:00:00", .Ticket("PROJ-1"), .Manual)?,
+            judged_as(3, "10:00:00", .Ticket("PROJ-9"), .Auto(.Low))?,
+            judged_as(4, "11:00:00", .Ticket("PROJ-9"), .Auto(.Low))?,
+            judged_as(5, "12:00:00", .Other, .Manual)?,
+            judged_as(6, "13:00:00", .Other, .Manual)?,
+            moment(7, "14:00:00")?,
+            judged_as(8, "2026-05-02T10:00:00Z", .Ticket("PROJ-3"), .Manual)?,
+            judged_as(9, "2026-05-02T11:00:00Z", .Ticket("PROJ-3"), .Manual)?,
+        ]
+        assert suggest_ticket(events, day, z) == .Some("PROJ-1")
+        events.push(judged_as(10, "15:00:00", .Ticket("PROJ-2"), .Auto(.High))?)
+        assert suggest_ticket(events, day, z) == .Some("PROJ-2")
+        assert suggest_ticket(events, day.add_days(2), z) == .None
+        // Kiritimati is 14 hours ahead, so events 8 and 9 fall on 3 May there.
+        assert suggest_ticket(events, day.add_days(2), load("Pacific/Kiritimati")?) == .Some("PROJ-3")
+        assert suggest_ticket([], day, z) == .None
+    }
+}
+
+test "single characters are answers, in lower case only" {
+    let m = keys()?
+    assert parse_answer("n", m) == .Some(.NotWork)
+    assert parse_answer("s", m) == .Some(.Skip)
+    assert parse_answer("?", m) == .Some(.Show)
+    assert parse_answer(" q\n", m) == .Some(.Quit)
+    for line in ["", "  ", "N", "S", "Q", "no", "n x", "??", "what"] { assert parse_answer(line, m) == .None }
+}
+
+test "a ticket is an answer, with an optional reason" {
+    let m = keys()?
+    let cases: Vec<(str, str, Option<str>)> = [
+        ("PROJ-12", "PROJ-12", .None),
+        ("  ops_3  ", "OPS-3", .None),
+        ("pRoJ_7 with Ada", "PROJ-7", .Some("with Ada")),
+        ("PROJ-1 \t  two  words ", "PROJ-1", .Some("two  words")),
+        ("PROJ-1 PROJ-2", "PROJ-1", .Some("PROJ-2")),
+        ("PROJ-1 café", "PROJ-1", .Some("café")),
+    ]
+    for c in cases {
+        assert parse_answer(c.0, m) == .Some(.Assign { ticket: c.1.clone(), reason: c.2.clone() })
+    }
+    let refused: Vec<str> = [
+        "PROJ-1x", "PROJ-1-2", "PROJ-1: x", "PROJ-", "PROJ 1", "PROJ1", "ABC-1", "x PROJ-1", "PROJ-1é", "12",
+    ]
+    for line in refused { assert parse_answer(line, m) == .None }
+}
+
+test "an answer with a key that starts with another key" {
+    let m = TicketMatcher.new(["A", "A_1"])?
+    assert parse_answer("a_1-5", m) == .Some(.Assign { ticket: "A_1-5", reason: .None })
+    assert parse_answer("a_1 x", m) == .Some(.Assign { ticket: "A-1", reason: .Some("x") })
+}

@@ -1,0 +1,335 @@
+namespace worklog.core
+
+/// How much an explanation tells about each block.
+@derive(Copy, Eq, Show)
+pub enum Detail {
+    /// The events that decide, and the time that rests on each.
+    Brief
+    /// Every interval.
+    Full
+}
+
+/// The least share of a day's ticket time, in percent, at which an unsure anchor is worth a look.
+priv const DOMINANT_PERCENT: i64 = 30
+
+/// Which events the hours of `day` rest on. `rows` are the intervals of that day, `events` and
+/// `current` are keyed by event id. `ticket` limits the blocks to that ticket's time; the summary and
+/// the suggestions still cover the whole day.
+pub fn render_explain(
+    day: Day,
+    rows: Vec<Interval>,
+    events: Map<i64, Event>,
+    current: Map<i64, Attribution>,
+    z: Zone,
+    detail: Detail,
+    ticket: Option<str>,
+) -> Vec<Line> {
+    if rows.is_empty() { return [Line { spans: [span("no data for ${day.to_str()}", .Muted)] }] }
+    let lines = summary(day, rows, current)
+    for block in by_block(rows, ticket) {
+        lines.push(Line { spans: [] })
+        lines.push(block_line(block, events, z))
+        match detail {
+            .Brief => lines.append_move(anchor_lines(block, events, current, z)),
+            .Full => {
+                for row in block { lines.push(interval_line(row, events, z)) }
+            },
+        }
+    }
+    lines.push(Line { spans: [] })
+    lines.append_move(suggestions(day, rows, events, current, z))
+    lines
+}
+
+/// The parts of an event that are printed.
+priv struct EventText {
+    time: str
+    source: str
+    detail: str
+}
+
+/// Stored intervals can be older than the events, so a missing event gets a placeholder.
+priv fn event_text(id: i64, events: Map<i64, Event>, z: Zone) -> EventText {
+    let .Some(event) = events.get_view(id) else {
+        return EventText { time: "--:--", source: "unknown", detail: "event $id" }
+    }
+    EventText {
+        time: z.hhmm(event.at),
+        source: one_line(event.source),
+        detail: one_line(excerpt(event.detail)),
+    }
+}
+
+priv fn reason_text(id: i64, current: Map<i64, Attribution>) -> str {
+    let .Some(attribution) = current.get_view(id) else { return "unknown reason" }
+    one_line(attribution.reason)
+}
+
+priv fn work_text(work: Work) -> str {
+    match work {
+        .Ticket(ticket) => one_line(ticket),
+        .Other => "non-feature",
+    }
+}
+
+priv fn confidence_text(confidence: Confidence) -> str {
+    match confidence {
+        .High => "high",
+        .Med => "med",
+        .Low => "low",
+    }
+}
+
+priv fn seconds_where(rows: Vec<Interval>, keep: |Interval| -> bool) -> i64 {
+    let total = 0
+    for row in rows {
+        if keep(row) { total += row.seconds }
+    }
+    total
+}
+
+/// The time that rests on the decision about one event.
+priv struct AnchorTime {
+    anchor: i64
+    work: Work
+    confidence: Confidence
+    /// The seconds of each interval of the event itself, and of each that took its decision.
+    own: Vec<i64>
+    inherited: Vec<i64>
+}
+
+priv fn total(seconds: Vec<i64>) -> i64 {
+    seconds.fold(0) { sum, s => sum + s }
+}
+
+priv fn AnchorTime.seconds(a: AnchorTime) -> i64 {
+    total(a.own) + total(a.inherited)
+}
+
+/// The anchors in `rows`, in the order first seen. Unresolved time has none.
+priv fn anchor_times(rows: Vec<Interval>) -> Vec<AnchorTime> {
+    let times: Vec<AnchorTime> = []
+    let index: Map<i64, u64> = Map.new()
+    for row in rows {
+        let .Resolved { work, basis, anchor } = row.verdict else { continue }
+        let i = index.lookup(anchor) ?? times.len()
+        if i == times.len() {
+            index.insert(anchor, i)
+            times.push(AnchorTime {
+                anchor,
+                work: work.clone(),
+                confidence: basis.confidence(),
+                own: [],
+                inherited: [],
+            })
+        }
+        if row.event_id == anchor { times[i].own.push(row.seconds) } else { times[i].inherited.push(row.seconds) }
+    }
+    times
+}
+
+/// A ticket's time on the day.
+priv struct TicketTime {
+    ticket: str
+    seconds: i64
+    anchors: Vec<AnchorTime>
+}
+
+/// Most time first, then by ticket.
+priv fn ticket_times(rows: Vec<Interval>) -> Vec<TicketTime> {
+    let times: Vec<TicketTime> = []
+    let index: Map<str, u64> = Map.new()
+    for anchor in move anchor_times(rows) {
+        let .Ticket(ticket) = anchor.work.clone() else { continue }
+        let i = index.lookup(ticket) ?? times.len()
+        if i == times.len() {
+            index.insert(ticket.clone(), i)
+            times.push(TicketTime { ticket, seconds: 0, anchors: [] })
+        }
+        times[i].seconds += anchor.seconds()
+        times[i].anchors.push(anchor)
+    }
+    times.sort_by { a, b => b.seconds.cmp(a.seconds).then_with() { a.ticket.cmp(b.ticket) } }
+    times
+}
+
+priv fn summary(day: Day, rows: Vec<Interval>, current: Map<i64, Attribution>) -> Vec<Line> {
+    let tickets = ticket_times(rows)
+    let blocks: Set<str> = Set.new()
+    for row in rows { let _ = blocks.insert(row.block_id.clone()) }
+    let hours_all = hours(seconds_where(rows) { _ => true })
+    let title = "${day.to_str()} — ${hours_all}h, ${blocks.len()} blocks, ${tickets.len()} tickets"
+    let lines: Vec<Line> = [Line { spans: [span(title, .Title)] }]
+    for t in tickets { lines.push(ticket_line(t, current)) }
+    let other = seconds_where(rows) { row => row.verdict is .Resolved { work: .Other, .. } }
+    if other > 0 { lines.push(Line { spans: [span("(non-feature)  ${hours(other)}h", .Muted)] }) }
+    let unresolved = seconds_where(rows) { row => row.verdict is .Unresolved }
+    if unresolved > 0 { lines.push(Line { spans: [span("(unresolved)  ${hours(unresolved)}h", .Muted)] }) }
+    lines
+}
+
+priv fn ticket_line(t: TicketTime, current: Map<i64, Attribution>) -> Line {
+    let own = 0
+    let inherited = 0
+    for a in t.anchors {
+        own += total(a.own)
+        inherited += total(a.inherited)
+    }
+    let rests_on = if own == 0 && inherited > 0 && t.anchors.len() == 1 {
+        let a = t.anchors[0]
+        "⚠ 100% inherited from ONE ${confidence_text(a.confidence)} anchor (${reason_text(a.anchor, current)})"
+    } else {
+        let sure = if own > 0 { " (${own_confidences(t)})" } else { "" }
+        "${hours(own)}h own$sure · ${hours(inherited)}h inherited"
+    }
+    Line { spans: [span("${one_line(t.ticket)}  ${hours(t.seconds)}h", .Value), span("  $rests_on", .Muted)] }
+}
+
+/// The confidences behind a ticket's own time, `high+low`.
+priv fn own_confidences(t: TicketTime) -> str {
+    let found: Vec<str> = []
+    for confidence in [Confidence.High, Confidence.Med, Confidence.Low] {
+        if t.anchors.any({ a => a.confidence == confidence && !a.own.is_empty() }) {
+            found.push(confidence_text(confidence))
+        }
+    }
+    std.text.join(found, "+")
+}
+
+/// The intervals of each block, only those for `ticket` when there is one.
+priv fn by_block(rows: Vec<Interval>, ticket: Option<str>) -> Vec<Vec<Interval>> {
+    let blocks: Vec<Vec<Interval>> = []
+    let index: Map<str, u64> = Map.new()
+    for row in rows {
+        if ticket is .Some(wanted) {
+            let .Resolved { work: .Ticket(own), .. } = row.verdict else { continue }
+            if own != wanted { continue }
+        }
+        let i = index.lookup(row.block_id) ?? blocks.len()
+        if i == blocks.len() {
+            index.insert(row.block_id.clone(), i)
+            blocks.push([])
+        }
+        blocks[i].push(row.clone())
+    }
+    blocks
+}
+
+/// The heading of a block. `rows` holds at least one interval.
+priv fn block_line(rows: Vec<Interval>, events: Map<i64, Event>, z: Zone) -> Line {
+    let start = rows[0].start
+    let end = rows[0].end
+    let ids: Set<i64> = Set.new()
+    let counts: Map<str, u64> = Map.new()
+    for row in rows {
+        if row.start < start { start = row.start }
+        if row.end > end { end = row.end }
+        if !ids.insert(row.event_id) { continue }
+        if events.get_view(row.event_id) is .Some(event) {
+            counts.insert(event.source.clone(), (counts.lookup(event.source) ?? 0) + 1)
+        }
+    }
+    let sources = counts.entries()
+    sources.sort_by { a, b => b.1.cmp(a.1).then_with() { a.0.cmp(b.0) } }
+    let listed = std.text.join(["${entry.1} ${one_line(entry.0)}" for entry in sources], ", ")
+    let time = "${z.hhmm(start)}–${z.hhmm(end)} · ${hours(seconds_where(rows) { _ => true })}h"
+    Line { spans: [span("block ${rows[0].block_id}  $time · ${ids.len()} events ($listed)", .Heading)] }
+}
+
+/// Two lines for each event that decides in the block, earliest first, then by event id.
+priv fn anchor_lines(
+    rows: Vec<Interval>,
+    events: Map<i64, Event>,
+    current: Map<i64, Attribution>,
+    z: Zone,
+) -> Vec<Line> {
+    let times = anchor_times(rows)
+    times.sort_by { a, b =>
+        time_of(a.anchor, events).cmp(time_of(b.anchor, events)).then(a.anchor.cmp(b.anchor))
+    }
+    let lines: Vec<Line> = []
+    for a in times {
+        let event = event_text(a.anchor, events, z)
+        lines.push(Line { spans: [span("  ${event.time}  ${event.source}  ${event.detail}", .Muted)] })
+        let why = "${reason_text(a.anchor, current)}, ${confidence_text(a.confidence)}"
+        let counts = "${a.own.len()} own + ${a.inherited.len()} inherited intervals"
+        let text = "  → ${work_text(a.work)} ($why) anchors ${hours(a.seconds())}h ($counts)"
+        lines.push(Line { spans: [span(text, .Muted)] })
+    }
+    lines
+}
+
+/// When the event happened. A missing one comes after all others.
+priv fn time_of(id: i64, events: Map<i64, Event>) -> std.time.Timestamp {
+    let .Some(event) = events.get_view(id) else { return std.time.Timestamp { ns: std.i64.MAX } }
+    event.at
+}
+
+priv fn interval_line(row: Interval, events: Map<i64, Event>, z: Zone) -> Line {
+    let event = event_text(row.event_id, events, z)
+    let outcome = match row.verdict {
+        .Unresolved => "unresolved",
+        .Resolved { work, anchor, .. } => {
+            let from = if anchor == row.event_id {
+                "own"
+            } else {
+                "inherited ← ${event_text(anchor, events, z).time}"
+            }
+            "${work_text(work)} ($from)"
+        },
+    }
+    let time = "${z.hhmm(row.start)}–${z.hhmm(row.end)}  ${hours(row.seconds)}h"
+    Line { spans: [span("  $time  ${event.source}  ${event.detail} → $outcome", .Muted)] }
+}
+
+/// What is worth deciding by hand.
+priv fn suggestions(
+    day: Day,
+    rows: Vec<Interval>,
+    events: Map<i64, Event>,
+    current: Map<i64, Attribution>,
+    z: Zone,
+) -> Vec<Line> {
+    let command = "worklog resolve --from ${day.to_str()}"
+    let lines: Vec<Line> = []
+    let in_tickets = seconds_where(rows) { row => row.verdict is .Resolved { work: .Ticket(_), .. } }
+    if dominant_anchor(rows) is .Some(a) {
+        let share = percent(a.seconds(), in_tickets)
+        if share >= DOMINANT_PERCENT {
+            let event = event_text(a.anchor, events, z)
+            let what = "${work_text(a.work)}, ${reason_text(a.anchor, current)}"
+            let text = "• ${hours(a.seconds())}h ($share%) rests on a single ${confidence_text(a.confidence)} anchor: "
+            text.push("$what @ ${event.time} (\"${event.detail}…\"). Verify or reassign: ")
+            lines.push(hint(text, command))
+        }
+    }
+    let low = seconds_where(rows) { row =>
+        row.verdict is .Resolved { work: .Ticket(_), basis: .Auto(.Low), .. }
+    }
+    if low > 0 { lines.push(hint("• ${hours(low)}h is low confidence → ", command)) }
+    let unresolved = seconds_where(rows) { row => row.verdict is .Unresolved }
+    if unresolved > 0 { lines.push(hint("• ${hours(unresolved)}h unresolved → ", command)) }
+    if lines.is_empty() {
+        let none = "suggestions: none — the day is fully high-confidence or manually decided"
+        lines.push(Line { spans: [span(none, .Muted)] })
+    }
+    lines
+}
+
+priv fn hint(text: str, command: str) -> Line {
+    Line { spans: [span(text.clone(), .Value), span(command.clone(), .Command)] }
+}
+
+/// The unsure anchor with the most ticket time. Of equal ones the first by ticket, then by event id.
+priv fn dominant_anchor(rows: Vec<Interval>) -> Option<AnchorTime> {
+    let unsure: Vec<AnchorTime> = []
+    for a in move anchor_times(rows) {
+        if a.work is .Ticket(_) && a.confidence != .High { unsure.push(a) }
+    }
+    unsure.sort_by { a, b =>
+        b.seconds().cmp(a.seconds())
+            .then_with() { work_text(a.work).cmp(work_text(b.work)) }
+            .then(a.anchor.cmp(b.anchor))
+    }
+    if unsure.is_empty() { .None } else { .Some(unsure[0].clone()) }
+}

@@ -1,0 +1,432 @@
+namespace worklog.core
+
+priv const MAY_1: str = "2026-05-01"
+
+/// Events with the decisions about them.
+priv struct History {
+    events: Vec<Event>
+    current: Map<i64, Attribution>
+}
+
+priv fn no_history() -> History {
+    History { events: [], current: Map.new() }
+}
+
+/// Adds an event. `when` is a time on 1 May 2026, or a full instant.
+priv fn History.add(mut h: History, id: i64, when: str, source: str, detail: str) fails { std.Malformed } {
+    let instant = if when.contains("T") { when.clone() } else { "2026-05-01T${when}:00Z" }
+    h.events.push(Event {
+        id,
+        natural_key: "$source:$id",
+        at: std.time.parse_rfc3339(instant)?,
+        source: source.clone(),
+        repo: .None,
+        kind: "x",
+        detail: detail.clone(),
+        context: Map.new(),
+    })
+}
+
+priv fn History.decide(mut h: History, event_id: i64, move work: Work, basis: Basis, reason: str) {
+    h.current.insert(event_id, Attribution { event_id, work, reason: reason.clone(), basis })
+}
+
+/// The intervals of `day` in `z`, in blocks as the default settings make them.
+priv fn History.rows(h: History, day: Day, z: Zone) -> Vec<Interval> {
+    [row.clone() for row in intervals(hour_blocks(judge(h.events.clone(), h.current)), z) if row.day == day]
+}
+
+priv fn History.explain(h: History, day: str, detail: Detail, ticket: Option<str>) -> str
+    needs { std.sys.Fs } fails { std.Malformed, time.TzError, std.sys.IoError } {
+    h.explain_in(utc()?, day, detail, ticket)?
+}
+
+priv fn History.explain_in(h: History, z: Zone, day: str, detail: Detail, ticket: Option<str>) -> str
+    fails { std.Malformed } {
+    let on = Day.parse(day)?
+    plain(render_explain(on, h.rows(on, z), h.by_id(), h.current, z, detail, ticket))
+}
+
+priv fn History.by_id(h: History) -> Map<i64, Event> {
+    let by_id: Map<i64, Event> = Map.new()
+    for event in h.events { by_id.insert(event.id, event.clone()) }
+    by_id
+}
+
+priv fn History.explain_rows(h: History, rows: Vec<Interval>, day: Day, detail: Detail, ticket: Option<str>) -> str
+    needs { std.sys.Fs } fails { time.TzError, std.sys.IoError } {
+    plain(render_explain(day, rows, h.by_id(), h.current, utc()?, detail, ticket))
+}
+
+/// Two tickets, time for no ticket, and time nobody decided about, each in its own block.
+priv fn mixed_day() -> History fails { std.Malformed } {
+    let h = no_history()
+    h.add(1, "09:00", "git", "PROJ-1: add search")?
+    h.add(2, "09:20", "zsh", "make test")?
+    h.add(3, "11:00", "git", "PROJ-2: fix typo")?
+    h.add(4, "11:15", "zsh", "make docs")?
+    h.add(5, "13:00", "git", "tidy up")?
+    h.add(6, "15:00", "zsh", "ls")?
+    h.decide(1, .Ticket("PROJ-1"), .Auto(.High), "commit-prefix")
+    h.decide(3, .Ticket("PROJ-2"), .Auto(.High), "commit-prefix")
+    h.decide(5, .Other, .Manual, "admin")
+    h
+}
+
+/// The lines about 1 May that don't depend on the filter or the level of detail.
+priv fn mixed_summary() -> Vec<str> {
+    [
+        "2026-05-01 — 1.6h, 4 blocks, 2 tickets",
+        "PROJ-1  0.6h  0.3h own (high) · 0.3h inherited",
+        "PROJ-2  0.5h  0.3h own (high) · 0.3h inherited",
+        "(non-feature)  0.3h",
+        "(unresolved)  0.3h",
+        "",
+    ]
+}
+
+/// The text of `mixed_day` with these lines about its blocks.
+priv fn mixed_text(blocks: Vec<str>) -> str {
+    let lines = mixed_summary()
+    lines.append_cloned(blocks)
+    lines.push("• 0.3h unresolved → worklog resolve --from 2026-05-01")
+    text(lines)
+}
+
+/// How the suggestion about a single anchor ends.
+priv fn verify_on(day: str) -> str {
+    "Verify or reassign: worklog resolve --from $day"
+}
+
+test "a day without intervals has no data" {
+    provide { std.sys.SystemFs } {
+        assert no_history().explain(MAY_1, .Brief, .None)? == "no data for 2026-05-01\n"
+        assert no_history().explain(MAY_1, .Full, .Some("PROJ-1"))? == "no data for 2026-05-01\n"
+    }
+}
+
+test "the hours are those of the report on the same day" {
+    provide { std.sys.SystemFs } {
+        let h = mixed_day()?
+        let csv = plain(render_report(
+            h.rows(Day.parse(MAY_1)?, utc()?), Map.new(), Map.new(), ReportOptions { format: .Csv },
+        ))
+        let reported: Vec<str> = []
+        for line in csv.lines() {
+            let fields = line.split(",")
+            match fields[2] {
+                "ticket" => reported.push("${fields[1]}  ${fields[3]}h"),
+                "non-feature" | "unresolved" => reported.push("(${fields[2]})  ${fields[3]}h"),
+                _ => {},
+            }
+        }
+        // The lines of the summary below its title, up to the hours.
+        let summary = h.explain(MAY_1, .Brief, .None)?.split("\n\n")[0].clone()
+        let explained: Vec<str> = []
+        for line in summary.lines() {
+            let fields = line.split("  ")
+            if fields.len() > 1 { explained.push("${fields[0]}  ${fields[1]}") }
+        }
+        assert reported.len() == 4
+        assert explained == reported
+    }
+}
+
+test "a day with only unresolved time" {
+    provide { std.sys.SystemFs } {
+        let h = no_history()
+        h.add(1, "10:00", "zsh", "ls")?
+        assert h.explain(MAY_1, .Brief, .None)? == text([
+            "2026-05-01 — 0.3h, 1 blocks, 0 tickets",
+            "(unresolved)  0.3h",
+            "",
+            "block 2026-05-01#1  09:45–10:00 · 0.3h · 1 events (1 zsh)",
+            "",
+            "• 0.3h unresolved → worklog resolve --from 2026-05-01",
+        ])
+    }
+}
+
+test "days and times are those of the zone" {
+    provide { std.sys.SystemFs } {
+        let h = no_history()
+        // 23:50 on 1 May and 00:20 on 2 May in Berlin.
+        h.add(1, "21:50", "git", "one")?
+        h.add(2, "22:20", "zsh", "two")?
+        h.decide(1, .Ticket("PROJ-1"), .Auto(.Med), "branch")
+        let berlin = load("Europe/Berlin")?
+        assert h.explain_in(berlin, "2026-05-02", .Full, .None)? == text([
+            "2026-05-02 — 0.3h, 1 blocks, 1 tickets",
+            "PROJ-1  0.3h  ⚠ 100% inherited from ONE med anchor (branch)",
+            "",
+            "block 2026-05-01#1  00:00–00:20 · 0.3h · 1 events (1 zsh)",
+            "  00:00–00:20  0.3h  zsh  two → PROJ-1 (inherited ← 23:50)",
+            "",
+            "• 0.3h (100%) rests on a single med anchor: PROJ-1, branch @ 23:50 (\"one…\"). ${verify_on("2026-05-02")}",
+        ])
+        assert h.explain_in(berlin, "2026-05-02", .Brief, .None)?.contains("\n  23:50  git  one\n")
+    }
+}
+
+test "brief shows the events that the hours of each block rest on" {
+    provide { std.sys.SystemFs } {
+        assert mixed_day()?.explain(MAY_1, .Brief, .None)? == mixed_text([
+            "block 2026-05-01#1  08:45–09:20 · 0.6h · 2 events (1 git, 1 zsh)",
+            "  09:00  git  PROJ-1: add search",
+            "  → PROJ-1 (commit-prefix, high) anchors 0.6h (1 own + 1 inherited intervals)",
+            "",
+            "block 2026-05-01#2  10:45–11:15 · 0.5h · 2 events (1 git, 1 zsh)",
+            "  11:00  git  PROJ-2: fix typo",
+            "  → PROJ-2 (commit-prefix, high) anchors 0.5h (1 own + 1 inherited intervals)",
+            "",
+            "block 2026-05-01#3  12:45–13:00 · 0.3h · 1 events (1 git)",
+            "  13:00  git  tidy up",
+            "  → non-feature (admin, high) anchors 0.3h (1 own + 0 inherited intervals)",
+            "",
+            "block 2026-05-01#4  14:45–15:00 · 0.3h · 1 events (1 zsh)",
+            "",
+        ])
+    }
+}
+
+test "full shows every interval and where its decision comes from" {
+    provide { std.sys.SystemFs } {
+        assert mixed_day()?.explain(MAY_1, .Full, .None)? == mixed_text([
+            "block 2026-05-01#1  08:45–09:20 · 0.6h · 2 events (1 git, 1 zsh)",
+            "  08:45–09:00  0.3h  git  PROJ-1: add search → PROJ-1 (own)",
+            "  09:00–09:20  0.3h  zsh  make test → PROJ-1 (inherited ← 09:00)",
+            "",
+            "block 2026-05-01#2  10:45–11:15 · 0.5h · 2 events (1 git, 1 zsh)",
+            "  10:45–11:00  0.3h  git  PROJ-2: fix typo → PROJ-2 (own)",
+            "  11:00–11:15  0.3h  zsh  make docs → PROJ-2 (inherited ← 11:00)",
+            "",
+            "block 2026-05-01#3  12:45–13:00 · 0.3h · 1 events (1 git)",
+            "  12:45–13:00  0.3h  git  tidy up → non-feature (own)",
+            "",
+            "block 2026-05-01#4  14:45–15:00 · 0.3h · 1 events (1 zsh)",
+            "  14:45–15:00  0.3h  zsh  ls → unresolved",
+            "",
+        ])
+    }
+}
+
+test "a ticket limits the blocks, not the summary or the suggestions" {
+    provide { std.sys.SystemFs } {
+        assert mixed_day()?.explain(MAY_1, .Brief, .Some("PROJ-2"))? == mixed_text([
+            "block 2026-05-01#2  10:45–11:15 · 0.5h · 2 events (1 git, 1 zsh)",
+            "  11:00  git  PROJ-2: fix typo",
+            "  → PROJ-2 (commit-prefix, high) anchors 0.5h (1 own + 1 inherited intervals)",
+            "",
+        ])
+        assert mixed_day()?.explain(MAY_1, .Full, .Some("PROJ-3"))? == mixed_text([])
+    }
+}
+
+test "the filter leaves out a block's other tickets, and its header counts what is left" {
+    provide { std.sys.SystemFs } {
+        let h = no_history()
+        h.add(1, "10:00", "git", "one")?
+        h.add(2, "10:30", "zsh", "two")?
+        h.decide(1, .Ticket("PROJ-1"), .Manual, "a")
+        h.decide(2, .Ticket("PROJ-2"), .Manual, "b")
+        assert h.explain(MAY_1, .Brief, .Some("PROJ-2"))? == text([
+            "2026-05-01 — 0.8h, 1 blocks, 2 tickets",
+            "PROJ-2  0.5h  0.5h own (high) · 0.0h inherited",
+            "PROJ-1  0.3h  0.3h own (high) · 0.0h inherited",
+            "",
+            "block 2026-05-01#1  10:00–10:30 · 0.5h · 1 events (1 zsh)",
+            "  10:30  zsh  two",
+            "  → PROJ-2 (b, high) anchors 0.5h (1 own + 0 inherited intervals)",
+            "",
+            "suggestions: none — the day is fully high-confidence or manually decided",
+        ])
+    }
+}
+
+test "a ticket that rests on one event of the day before gets a warning and a suggestion" {
+    provide { std.sys.SystemFs } {
+        let h = no_history()
+        h.add(1, "23:50", "claude", "plan PROJ-9")?
+        h.add(2, "2026-05-02T00:10:00Z", "zsh", "make")?
+        h.add(3, "2026-05-02T00:25:00Z", "zsh", "ls")?
+        h.decide(1, .Ticket("PROJ-9"), .Auto(.Med), "mentions")
+        assert h.explain("2026-05-02", .Brief, .None)? == text([
+            "2026-05-02 — 0.4h, 1 blocks, 1 tickets",
+            "PROJ-9  0.4h  ⚠ 100% inherited from ONE med anchor (mentions)",
+            "",
+            "block 2026-05-01#1  00:00–00:25 · 0.4h · 2 events (2 zsh)",
+            "  23:50  claude  plan PROJ-9",
+            "  → PROJ-9 (mentions, med) anchors 0.4h (0 own + 2 inherited intervals)",
+            "",
+            "• 0.4h (100%) rests on a single med anchor: PROJ-9, mentions @ 23:50 (\"plan PROJ-9…\"). ${verify_on("2026-05-02")}",
+        ])
+    }
+}
+
+/// `seconds` on 1 May for `ticket`, at the event that decides.
+priv fn share(event_id: i64, ticket: str, confidence: Confidence, seconds: i64) -> Interval fails { std.Malformed } {
+    let verdict: Verdict = .Resolved { work: .Ticket(ticket.clone()), basis: .Auto(confidence), anchor: event_id }
+    Interval { event_id, ..interval_on(MAY_1, verdict, seconds)? }
+}
+
+/// What the explanation of `rows` suggests: the lines after the last empty one.
+priv fn suggestions_for(rows: Vec<Interval>) -> Vec<str>
+    needs { std.sys.Fs } fails { std.Malformed, time.TzError, std.sys.IoError } {
+    let h = no_history()
+    for id in [1i64, 2] {
+        h.add(id, "10:00", "zsh", "x")?
+        h.decide(id, .Other, .Manual, "why")
+    }
+    let shown = h.explain_rows(rows, Day.parse(MAY_1)?, .Brief, .None)?
+    let sections = shown.trim().split("\n\n")
+    [line.clone() for line in sections[sections.len() - 1].lines()]
+}
+
+test "an unsure anchor is worth a look from 30 percent of the ticket time, rounded" {
+    provide { std.sys.SystemFs } {
+        let quiet: Vec<str> = ["suggestions: none — the day is fully high-confidence or manually decided"]
+        assert suggestions_for([share(1, "PROJ-1", .High, 7060)?, share(2, "PROJ-2", .Med, 2940)?])? == quiet
+        let hint: Vec<str> = [
+            "• 0.8h (30%) rests on a single med anchor: PROJ-2, why @ 10:00 (\"x…\"). ${verify_on(MAY_1)}",
+        ]
+        assert suggestions_for([share(1, "PROJ-1", .High, 7050)?, share(2, "PROJ-2", .Med, 2950)?])? == hint
+        // Time without a ticket doesn't count towards the total.
+        let rows: Vec<Interval> = [
+            share(1, "PROJ-1", .High, 7050)?, share(2, "PROJ-2", .Med, 2950)?, other(MAY_1, 90_000)?,
+        ]
+        assert suggestions_for(rows)? == hint
+        assert suggestions_for([share(1, "PROJ-1", .High, 90_000)?])? == quiet
+        assert suggestions_for([share(1, "PROJ-1", .Low, 0)?])? == quiet
+    }
+}
+
+test "only the largest unsure anchor is named, then low and unresolved time" {
+    provide { std.sys.SystemFs } {
+        let rows: Vec<Interval> = [
+            share(1, "PROJ-1", .Med, 3600)?, share(2, "PROJ-2", .Low, 5400)?, unresolved(MAY_1, 1800)?,
+        ]
+        assert suggestions_for(rows)? == [
+            "• 1.5h (60%) rests on a single low anchor: PROJ-2, why @ 10:00 (\"x…\"). ${verify_on("2026-05-01")}",
+            "• 1.5h is low confidence → worklog resolve --from 2026-05-01",
+            "• 0.5h unresolved → worklog resolve --from 2026-05-01",
+        ]
+    }
+}
+
+test "an unsure decision that time is for no ticket is never suggested" {
+    provide { std.sys.SystemFs } {
+        let no_ticket: Verdict = .Resolved { work: .Other, basis: .Auto(.Low), anchor: 1 }
+        let rows: Vec<Interval> = [interval_on(MAY_1, no_ticket, 7200)?, share(2, "PROJ-2", .Med, 3600)?]
+        assert suggestions_for(rows)? == [
+            "• 1.0h (100%) rests on a single med anchor: PROJ-2, why @ 10:00 (\"x…\"). ${verify_on(MAY_1)}",
+        ]
+    }
+}
+
+test "equally large anchors go by ticket, then by event id" {
+    provide { std.sys.SystemFs } {
+        let by_ticket = suggestions_for([share(1, "PROJ-2", .Med, 3600)?, share(2, "PROJ-1", .Med, 3600)?])?
+        assert by_ticket[0].contains("anchor: PROJ-1,")
+        let h = no_history()
+        h.add(8, "10:00", "zsh", "eight")?
+        h.add(7, "10:00", "zsh", "seven")?
+        let rows: Vec<Interval> = [share(8, "PROJ-1", .Med, 3600)?, share(7, "PROJ-1", .Med, 3600)?]
+        let shown = h.explain_rows(rows, Day.parse(MAY_1)?, .Brief, .None)?
+        assert shown.contains("@ 10:00 (\"seven…\")")
+        // Two anchors at the same time.
+        assert shown.find("  10:00  zsh  seven")? < shown.find("  10:00  zsh  eight")?
+    }
+}
+
+test "a ticket's own time lists each confidence once, surest first" {
+    provide { std.sys.SystemFs } {
+        let h = no_history()
+        let rows: Vec<Interval> = [
+            share(1, "PROJ-1", .Low, 3600)?, share(2, "PROJ-1", .High, 3600)?,
+            share(3, "PROJ-1", .Med, 3600)?, share(4, "PROJ-1", .Low, 3600)?,
+        ]
+        let shown = h.explain_rows(rows, Day.parse(MAY_1)?, .Brief, .None)?
+        assert shown.contains("\nPROJ-1  4.0h  4.0h own (high+med+low) · 0.0h inherited\n")
+    }
+}
+
+test "inherited time without a sole anchor gets no warning" {
+    provide { std.sys.SystemFs } {
+        let h = no_history()
+        // Events 3 and 4 take the decisions of 1 and 2.
+        let rows: Vec<Interval> = [
+            Interval { event_id: 3, ..share(1, "PROJ-1", .Med, 3600)? },
+            Interval { event_id: 4, ..share(2, "PROJ-1", .Med, 3600)? },
+        ]
+        let shown = h.explain_rows(rows, Day.parse(MAY_1)?, .Brief, .None)?
+        assert shown.contains("\nPROJ-1  2.0h  0.0h own · 2.0h inherited\n")
+    }
+}
+
+test "sources are counted most first, then by name" {
+    provide { std.sys.SystemFs } {
+        let h = no_history()
+        h.add(1, "10:00", "zsh", "x")?
+        h.add(2, "10:01", "git", "x")?
+        h.add(3, "10:02", "claude", "x")?
+        h.add(4, "10:03", "claude", "x")?
+        assert h.explain(MAY_1, .Brief, .None)?.contains(" · 4 events (2 claude, 1 git, 1 zsh)\n")
+    }
+}
+
+test "outside text stays on its line and is cut at 120 characters" {
+    provide { std.sys.SystemFs } {
+        let h = no_history()
+        let tail = "é".repeat(200)
+        h.add(1, "10:00", "claude", "a\nb\r\n\u{1b}[31m$tail")?
+        h.decide(1, .Ticket("PROJ-1"), .Auto(.Med), "said\nso")
+        // `a b   [31m` is 10 characters.
+        let cut = "a b   [31m${"é".repeat(110)}"
+        assert h.explain(MAY_1, .Brief, .None)? == text([
+            "2026-05-01 — 0.3h, 1 blocks, 1 tickets",
+            "PROJ-1  0.3h  0.3h own (med) · 0.0h inherited",
+            "",
+            "block 2026-05-01#1  09:45–10:00 · 0.3h · 1 events (1 claude)",
+            "  10:00  claude  $cut",
+            "  → PROJ-1 (said so, med) anchors 0.3h (1 own + 0 inherited intervals)",
+            "",
+            "• 0.3h (100%) rests on a single med anchor: PROJ-1, said so @ 10:00 (\"$cut…\"). ${verify_on("2026-05-01")}",
+        ])
+        assert h.explain(MAY_1, .Full, .None)?.contains("\n  09:45–10:00  0.3h  claude  $cut → PROJ-1 (own)\n")
+    }
+}
+
+test "a missing event or decision is named by its id instead" {
+    provide { std.sys.SystemFs } {
+        let h = no_history()
+        let day = Day.parse(MAY_1)?
+        let rows: Vec<Interval> = [Interval { event_id: 8, ..share(7, "PROJ-1", .Med, 3600)? }]
+        assert h.explain_rows(rows, day, .Brief, .None)? == text([
+            "2026-05-01 — 1.0h, 1 blocks, 1 tickets",
+            "PROJ-1  1.0h  ⚠ 100% inherited from ONE med anchor (unknown reason)",
+            "",
+            "block 2026-05-01#1  10:00–11:00 · 1.0h · 1 events ()",
+            "  --:--  unknown  event 7",
+            "  → PROJ-1 (unknown reason, med) anchors 1.0h (0 own + 1 inherited intervals)",
+            "",
+            "• 1.0h (100%) rests on a single med anchor: PROJ-1, unknown reason @ --:-- (\"event 7…\"). ${verify_on("2026-05-01")}",
+        ])
+        assert h.explain_rows(rows, day, .Full, .None)?
+            .contains("\n  10:00–11:00  1.0h  unknown  event 8 → PROJ-1 (inherited ← --:--)\n")
+    }
+}
+
+test "headings and commands stand out in an explanation" {
+    provide { std.sys.SystemFs } {
+        let h = mixed_day()?
+        let day = Day.parse(MAY_1)?
+        let z = utc()?
+        let lines = render_explain(day, h.rows(day, z), h.by_id(), h.current, z, .Brief, .Some("PROJ-1"))
+        assert [[span.role for span in line.spans] for line in lines] == [
+            [.Title], [.Value, .Muted], [.Value, .Muted], [.Muted], [.Muted], [],
+            [.Heading], [.Muted], [.Muted], [],
+            [.Value, .Command],
+        ]
+        assert lines[10].spans[1].text == "worklog resolve --from 2026-05-01"
+    }
+}

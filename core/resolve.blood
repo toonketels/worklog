@@ -1,0 +1,68 @@
+namespace worklog.core
+
+/// What the user answers when asked about a block.
+@derive(Eq, Show)
+pub enum Answer {
+    /// The block is for this ticket.
+    Assign {
+        ticket: str
+        reason: Option<str>
+    }
+    /// The block belongs to no ticket.
+    NotWork
+    Skip
+    /// Show the events of the block.
+    Show
+    Quit
+}
+
+/// The blocks to ask about: those that start on a local day from `from` to `to`, both included, and
+/// have no decision that settles them. Longest first, then earliest.
+pub fn resolve_queue(bs: Vec<Block>, z: Zone, from: Day, to: Day) -> Vec<Block> {
+    let queue: Vec<Block> = []
+    for b in bs {
+        let day = z.day_of(b.start)
+        if day >= from && day <= to && !b.has_deciding() { queue.push(b.clone()) }
+    }
+    queue.sort_by { a, b =>
+        std.time.between(b.start, b.end()).cmp(std.time.between(a.start, a.end()))
+            .then_with() { z.day_of(a.start).cmp(z.day_of(b.start)) }
+            .then_with() { a.start.cmp(b.start) }
+    }
+    queue
+}
+
+/// The ticket that most of the day's settled events are for. Of equally frequent ones, the first in
+/// text order.
+pub fn suggest_ticket(events: Vec<Judged>, day: Day, z: Zone) -> Option<str> {
+    let counts: Map<str, u64> = Map.new()
+    for j in events {
+        let .Some(attribution) = j.attribution else { continue }
+        let .Ticket(ticket) = attribution.work else { continue }
+        if !attribution.basis.is_deciding() || z.day_of(j.event.at) != day { continue }
+        counts.insert(ticket.clone(), (counts.lookup(ticket) ?? 0) + 1)
+    }
+    let ranked = counts.entries()
+    ranked.sort_by { a, b => b.1.cmp(a.1).then_with() { a.0.cmp(b.0) } }
+    if ranked.is_empty() { .None } else { .Some(ranked[0].0.clone()) }
+}
+
+/// Reads an answer: `n`, `s`, `?`, `q`, or a ticket in any case and optionally a reason after it.
+/// Anything else is `.None`.
+pub fn parse_answer(line: str, m: TicketMatcher) -> Option<Answer> {
+    let text = line.trim()
+    match text {
+        "n" => return .Some(.NotWork),
+        "s" => return .Some(.Skip),
+        "?" => return .Some(.Show),
+        "q" => return .Some(.Quit),
+        _ => {},
+    }
+    let .Some(found) = match_at(m, text, 0) else { return .None }
+    if found.end < text.len() && !std.text.is_ascii_space(text.byte(found.end)) { return .None }
+    let reason = text[found.end..text.len()].trim()
+    .Some(.Assign {
+        ticket: found.ticket.clone(),
+        reason: if reason.is_empty() { .None } else { .Some(reason) },
+    })
+}
