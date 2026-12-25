@@ -337,6 +337,95 @@ test "clearing a decision falls back to the automatic row, or to nothing" {
     }
 }
 
+/// Every way in which decisions and an automatic row can meet. The ids of the decisions are not in order.
+priv const MIXED: str = """
+PRAGMA foreign_keys = OFF;
+INSERT INTO events (id, natural_key, ts, source, kind, detail)
+  VALUES (1, 'a', 't', 'git', 'commit', ''), (2, 'b', 't', 'git', 'commit', ''), (3, 'c', 't', 'git', 'commit', ''),
+         (4, 'd', 't', 'git', 'commit', ''), (5, 'e', 't', 'git', 'commit', ''), (6, 'f', 't', 'git', 'commit', ''),
+         (7, 'g', 't', 'git', 'commit', ''), (8, 'h', 't', 'git', 'commit', ''), (9, 'i', 't', 'git', 'commit', ''),
+         (10, 'j', 't', 'git', 'commit', '');
+INSERT INTO auto_attributions
+  VALUES (2, 'PROJ-2', 'auto 2', 'high', 't'), (4, 'PROJ-4', 'auto 4', 'med', 't'), (5, 'PROJ-5', 'auto 5', 'low', 't'),
+         (7, 'PROJ-7', 'auto 7', 'med', 't'), (8, 'PROJ-8', 'auto 8', 'high', 't'), (10, 'PROJ-10', 'auto 10', 'high', 't'),
+         (98, 'PROJ-98', 'no event', 'high', 't');
+INSERT INTO decisions (id, event_id, action, ticket, reason, decided_at)
+  VALUES (30, 9, 'assign', 'OPS-2', 'last', 't'), (1, 3, 'assign', 'OPS-3', 'only', 't'),
+         (2, 4, 'assign', NULL, 'no ticket', 't'), (3, 5, 'clear', NULL, 'undo', 't'), (4, 6, 'clear', NULL, 'undo', 't'),
+         (5, 7, 'assign', 'OPS-7', 'first', 't'), (6, 8, 'assign', 'OPS-8', 'first', 't'), (7, 7, 'clear', NULL, 'undo', 't'),
+         (8, 8, 'clear', NULL, 'undo', 't'), (9, 8, 'assign', 'OPS-9', 'again', 't'), (10, 9, 'assign', 'OPS-1', 'first', 't'),
+         (11, 10, 'other', 'OPS-10', 'unknown action', 't'), (12, 99, 'assign', 'OPS-99', 'no event', 't');
+"""
+
+test "the current attributions are those of the view" {
+    let expected = [
+        "2|PROJ-2|auto 2|auto|high",
+        "3|OPS-3|only|manual|high",
+        "4||no ticket|manual|high",
+        "5|PROJ-5|auto 5|auto|low",
+        "7|PROJ-7|auto 7|auto|med",
+        "8|OPS-9|again|manual|high",
+        "9|OPS-2|last|manual|high",
+    ]
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        sql.exec_script(MIXED)?
+        let rows: Vec<str> = []
+        for a in current_attributions()?.values_view() {
+            let method = if a.basis is .Manual { "manual" } else { "auto" }
+            let confidence = text_of(CONFIDENCES, a.basis.confidence())?.as_str() ?? ""
+            rows.push("${a.event_id}|${ticket_of(a.work) ?? ""}|${a.reason}|$method|$confidence")
+        }
+        assert rows == expected
+    }
+    // Blood's SQLite can't query the view, so the real one tells what is in it, where it is installed.
+    provide { std.sys.SystemProcess } {
+        let cmd = std.sys.command("sqlite3")
+        let schema = std.text.join([migration.script.clone() for migration in MIGRATIONS], ";")
+        let query = "SELECT event_id, ticket, reason, method, confidence FROM current_attributions ORDER BY event_id"
+        cmd.args = [":memory:", "$schema;$MIXED;$query"]
+        match (try std.sys.Process.run_status(cmd)) {
+            .Ok(output) => {
+                assert output.stdout.lines() == expected
+            },
+            .Err(e) => {
+                assert e.kind is .NotFound
+            },
+        }
+    }
+}
+
+test "many decisions can be read" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let at = instant("2026-07-01T10:00:00Z")?
+        let m = matcher()?
+        // Blood's SQLite gives up on a join that compares more than 25 million pairs of rows, which is 5,000 by 5,000.
+        sql.tx_write { mut tx =>
+            for id in 1..5_002 {
+                save_event(tx, "git", commit("$id", "alpha")?, .Keep, m)?
+                append_decision(tx, id.to_i64(), .Other, "", at)?
+            }
+        }?
+        assert current_attributions()?.len() == 5_001
+    }
+}
+
+test "more events can be read than Blood's SQLite can sort" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        // 135 MB in few rows, which is quick to write.
+        let long = std.text.repeat("x", 1_000_000)
+        let m = matcher()?
+        sql.tx_write { mut tx =>
+            for n in 0..135 {
+                save_event(tx, "git", worklog.core.RawEvent { detail: long.clone(), ..commit("$n", "alpha")? }, .Keep, m)?
+            }
+        }?
+        assert all_events()?.len() == 135
+    }
+}
+
 test "a failed transaction writes nothing" {
     provide { sql.sqlite.Memory } {
         migrate()?

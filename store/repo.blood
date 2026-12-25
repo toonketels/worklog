@@ -193,8 +193,12 @@ priv struct EventRow {
 /// Every event, ordered by time, source and key.
 pub fn all_events() -> Vec<worklog.core.Event> needs { sql.Db } fails { sql.Error } {
     let rows = sql"""
-        SELECT id, natural_key, ts, source, repo, kind, detail, context FROM events ORDER BY ts, source, natural_key
+        SELECT id, natural_key, ts, source, repo, kind, detail, context FROM events
         """.query_as<EventRow>()?
+    // Sorted here, because Blood's SQLite fails when the rows to sort take more than 128 MB.
+    rows.sort_by { a, b =>
+        a.ts.cmp(b.ts).then_with() { a.source.cmp(b.source).then_with() { a.natural_key.cmp(b.natural_key) } }
+    }
     let events: Vec<worklog.core.Event> = Vec.with_capacity(rows.len())
     for row in move rows {
         events.push(worklog.core.Event {
@@ -212,39 +216,44 @@ pub fn all_events() -> Vec<worklog.core.Event> needs { sql.Db } fails { sql.Erro
 }
 
 @derive(sql.Row)
-priv struct AttributionRow {
+priv struct DecisionRow {
     event_id: i64
+    action: str
     ticket: Option<str>
     reason: str
-    method: Method
-    confidence: worklog.core.Confidence
+}
+
+@derive(sql.Row)
+priv struct AutoAttributionRow {
+    event_id: i64
+    ticket: str
+    reason: str
+    confidence: str
 }
 
 /// What each event was for, by event id: its last decision, else its automatic row. Events with neither are left out.
 pub fn current_attributions() -> Map<i64, worklog.core.Attribution> needs { sql.Db } fails { sql.Error } {
-    // The same rows as the view of that name, which Blood's SQLite can't query.
-    let rows = sql"""
-        SELECT e.id AS event_id,
-               CASE WHEN l.action='assign' THEN l.ticket ELSE a.ticket END AS ticket,
-               CASE WHEN l.action='assign' THEN l.reason ELSE a.reason END AS reason,
-               CASE WHEN l.action='assign' THEN 'manual' ELSE 'auto' END AS method,
-               CASE WHEN l.action='assign' THEN 'high' ELSE a.confidence END AS confidence
-        FROM events e
-        LEFT JOIN (SELECT d.* FROM decisions d
-                   JOIN (SELECT event_id, MAX(id) AS mid FROM decisions GROUP BY event_id) m
-                     ON m.mid = d.id) l ON l.event_id = e.id
-        LEFT JOIN auto_attributions a ON a.event_id = e.id
-        WHERE l.action='assign'
-           OR (a.event_id IS NOT NULL AND (l.action IS NULL OR l.action='clear'))
-        """.query_as<AttributionRow>()?
+    // The same rows as the view of that name, which Blood's SQLite can't query. It also gives up on a join that
+    // compares more than 25 million pairs of rows, so the tables are read one by one.
+    let ids = sql.column<i64>(sql"SELECT id FROM events ORDER BY id")?
+    let last: Map<i64, DecisionRow> = Map.new()
+    let decisions = sql"SELECT event_id, action, ticket, reason FROM decisions ORDER BY id".query_as<DecisionRow>()?
+    for row in move decisions { last.insert(row.event_id, row) }
+    let autos: Map<i64, AutoAttributionRow> = Map.new()
+    let automatic = sql"SELECT event_id, ticket, reason, confidence FROM auto_attributions".query_as<AutoAttributionRow>()?
+    for row in move automatic { autos.insert(row.event_id, row) }
+
     let current: Map<i64, worklog.core.Attribution> = Map.new()
-    for row in move rows {
-        current.insert(row.event_id, worklog.core.Attribution {
-            event_id: row.event_id
-            work: work_of(row.ticket)
-            reason: row.reason
-            basis: basis_of(row.method, row.confidence)
-        })
+    for id in ids {
+        let (work, reason, basis): (worklog.core.Work, str, worklog.core.Basis) = match last.get_view(id) {
+            .Some(d) if d.action == "assign" => (work_of(d.ticket), d.reason.clone(), .Manual),
+            .Some(d) if d.action != "clear" => continue,
+            _ => {
+                let .Some(a) = autos.get_view(id) else { continue }
+                (.Ticket(a.ticket.clone()), a.reason.clone(), .Auto(value_of(CONFIDENCES, sql.text(a.confidence))?))
+            },
+        }
+        current.insert(id, worklog.core.Attribution { event_id: id, work, reason, basis })
     }
     current
 }
@@ -370,8 +379,12 @@ pub fn intervals_between(
 ) -> Vec<worklog.core.Interval> needs { sql.Db } fails { sql.Error } {
     let rows = sql"""
         SELECT day, block_id, start, "end", seconds, ticket, status, method, confidence, event_id, anchor_event_id
-        FROM intervals WHERE day >= ${sql.bind(from)} AND day <= ${sql.bind(to)} ORDER BY day, block_id, start
+        FROM intervals WHERE day >= ${sql.bind(from)} AND day <= ${sql.bind(to)}
         """.query_as<IntervalRow>()?
+    // Sorted here for the same reason as the events.
+    rows.sort_by { a, b =>
+        a.day.cmp(b.day).then_with() { a.block_id.cmp(b.block_id).then_with() { a.start.cmp(b.start) } }
+    }
     let intervals: Vec<worklog.core.Interval> = Vec.with_capacity(rows.len())
     for row in move rows {
         intervals.push(worklog.core.Interval {
