@@ -416,6 +416,16 @@ pub fn save_ticket(tx: sql.Tx, t: worklog.core.Ticket) needs { sql.Db } fails { 
         """)?
 }
 
+/// Stores that the tracker doesn't have a ticket. One that it described before stays as it is, because a wrong site or
+/// a login that sees less gives the same answer. Returns whether the ticket is now stored as missing.
+pub fn save_missing(tx: sql.Tx, key: str, synced_at: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let changed = tx.exec(sql"""
+        INSERT INTO tickets (key, synced_at) VALUES ($key, $synced_at)
+        ON CONFLICT(key) DO UPDATE SET synced_at = excluded.synced_at WHERE tickets.summary IS NULL
+        """)?
+    changed > 0
+}
+
 @derive(sql.Row)
 priv struct TicketRow {
     key: str

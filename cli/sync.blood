@@ -4,26 +4,33 @@ namespace worklog.cli
 priv const TICKETS: str = "tickets"
 priv const PARENTS: str = "parents"
 
-/// How many tickets the tracker has described, and how many it doesn't have.
-@derive(Copy)
-priv struct Tally {
-    synced: u64 = 0
-    missing: u64 = 0
+/// How many tickets the tracker was asked for, by what came of it.
+@derive(Copy, Eq, Show)
+pub struct Tally {
+    /// Described and stored.
+    pub synced: u64 = 0
+    /// Not found, and stored as missing.
+    pub missing: u64 = 0
+    /// Not found, but described before. What was stored stays.
+    pub kept: u64 = 0
 }
 
 /// Looks up the tickets of all events, and then their parents, and stores what the tracker says about them.
-/// `NewOnly` leaves out tickets known to be missing and parents already stored. Returns how many tickets it
-/// stored and how many are missing. A failure ends the run, but what was stored before it stays.
-pub fn sync_tickets(scope: worklog.core.Scope) -> (u64, u64)
+/// `NewOnly` leaves out tickets known to be missing and parents already stored. A login that isn't accepted
+/// ends the run before anything is stored. A later failure ends it too, but what was stored before it stays.
+pub fn sync_tickets(scope: worklog.core.Scope) -> Tally
 needs { sql.Db, worklog.core.Tracker, worklog.core.Progress, std.sys.Clock } fails { Fault } {
     let at = worklog.core.format_ts(std.sys.Clock.wall())
     let tally = Tally {}
     let tickets = tickets_to_ask(scope) catch { e => fail .Store(worklog.store.Error.of(e)) }
+    if !tickets.is_empty() {
+        worklog.core.Tracker.check_login() catch { e => fail .Tracker { message: e.message.clone() } }
+    }
     let parents = ask_for(TICKETS, tickets, at, mut tally)?
     let others = parents_to_ask(scope, parents, tickets) catch { e => fail .Store(worklog.store.Error.of(e)) }
     // One level is enough to get from a sub-task to its story.
     let _ = ask_for(PARENTS, others, at, mut tally)?
-    (tally.synced, tally.missing)
+    tally
 }
 
 /// The keys that events are for and that no tracker can have, sorted. `sync_tickets` leaves them out.
@@ -80,11 +87,10 @@ needs { sql.Db, worklog.core.Tracker, worklog.core.Progress } fails { Fault } {
     worklog.core.Progress.step(name, 0, keys.len())
     let parents: Vec<str> = []
     for i in 0..keys.len() {
-        let ticket = match worklog.core.Tracker.issue(keys[i]) {
+        match worklog.core.Tracker.issue(keys[i]) {
             .Found(issue) => {
                 if issue.parent_key is .Some(parent) { parents.push(parent.clone()) }
-                tally.synced += 1
-                worklog.core.Ticket {
+                let ticket = worklog.core.Ticket {
                     key: issue.key.clone(),
                     summary: .Some(issue.summary.clone()),
                     kind: .Some(issue.kind.clone()),
@@ -92,21 +98,15 @@ needs { sql.Db, worklog.core.Tracker, worklog.core.Progress } fails { Fault } {
                     status: .Some(issue.status.clone()),
                     synced_at: at.clone(),
                 }
+                save(ticket) catch { e => fail .Store(worklog.store.Error.of(e)) }
+                tally.synced += 1
             },
             .Missing => {
-                tally.missing += 1
-                worklog.core.Ticket {
-                    key: keys[i].clone(),
-                    summary: .None,
-                    kind: .None,
-                    parent_key: .None,
-                    status: .None,
-                    synced_at: at.clone(),
-                }
+                let is_missing = save_missing(keys[i], at) catch { e => fail .Store(worklog.store.Error.of(e)) }
+                if is_missing { tally.missing += 1 } else { tally.kept += 1 }
             },
             .Failed { message } => fail .Tracker { message: message.clone() },
         }
-        save(ticket) catch { e => fail .Store(worklog.store.Error.of(e)) }
         worklog.core.Progress.step(name, i + 1, keys.len())
     }
     parents
@@ -115,4 +115,9 @@ needs { sql.Db, worklog.core.Tracker, worklog.core.Progress } fails { Fault } {
 /// In a transaction of its own, so that a later failure doesn't undo it.
 priv fn save(t: worklog.core.Ticket) needs { sql.Db } fails { sql.Error } {
     sql.tx_write { mut tx => worklog.store.save_ticket(tx, t)? }?
+}
+
+/// In a transaction of its own too.
+priv fn save_missing(key: str, at: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx => worklog.store.save_missing(tx, key, at)? }?
 }

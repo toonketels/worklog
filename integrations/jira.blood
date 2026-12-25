@@ -67,7 +67,7 @@ priv fn token_from(command: Vec<str>) -> std.Redacted<str>
 needs { std.sys.Process } fails { JiraConfig.TokenError } {
     let cmd = std.sys.command(command[0])
     cmd.args = command.slice(1, command.len())
-    // The program may ask the user something.
+    // It gets no standard input, but it may have something to tell the user, such as to touch a key.
     cmd.stderr = .Inherit
     // Messages leave out the arguments, which could hold a secret, and what the program printed.
     let shown = "token_command \"${command[0]}\""
@@ -111,6 +111,10 @@ priv const UNSAFE_SITE: str = "the address of Jira must be an https address with
 /// Looks up tickets in the Jira at `site`. `auth` is the value of the `Authorization` header, see `basic_auth`.
 pub layer worklog.core.Tracker.Jira(site: str, move auth: std.Redacted<str>): worklog.core.Tracker
 needs { http.Client, std.sys.Clock } {
+    fn check_login() fails { worklog.core.Tracker.Error } {
+        if !is_safe_site(site) { fail worklog.core.Tracker.Error { message: UNSAFE_SITE.clone() } }
+        ask_login(site, auth)?
+    }
     fn issue(key: str) -> worklog.core.Lookup {
         if !is_safe_site(site) { return .Failed { message: UNSAFE_SITE.clone() } }
         // The key becomes part of the address.
@@ -119,10 +123,40 @@ needs { http.Client, std.sys.Clock } {
     }
 }
 
+/// What the login check is called where a message names a ticket.
+priv const LOGIN_CHECK: str = "the login check"
+
+priv const REFUSED: str = "Jira refused the login"
+
+/// Asks Jira whose login this is. The caller has checked `site`.
+priv fn ask_login(site: str, auth: std.Redacted<str>)
+needs { http.Client, std.sys.Clock } fails { worklog.core.Tracker.Error } {
+    let why = match (try get(site, auth, "myself", LOGIN_CHECK)) {
+        .Ok(response) => match response.status {
+            200 => return,
+            401 | 403 => REFUSED.clone(),
+            status => "Jira answered $status for $LOGIN_CHECK",
+        },
+        .Err(e) => e.message.clone(),
+    }
+    // Any of the three can be wrong: another site can answer with anything.
+    fail worklog.core.Tracker.Error { message: "$why; check tracker.jira.site, tracker.jira.email and the token" }
+}
+
 /// Asks for one ticket. The caller has checked `site` and `key`.
 priv fn ask(site: str, auth: std.Redacted<str>, key: str) -> worklog.core.Lookup needs { http.Client, std.sys.Clock } {
+    match (try get(site, auth, "issue/$key?fields=summary,issuetype,parent,status", key)) {
+        .Ok(response) => lookup_of(response, key),
+        .Err(e) => .Failed { message: e.message.clone() },
+    }
+}
+
+/// Jira's answer to a question, whatever its status. `path` is the address of the question below that of the API, and
+/// `what` is its name in messages.
+priv fn get(site: str, auth: std.Redacted<str>, path: str, what: str) -> http.ClientResponse
+needs { http.Client, std.sys.Clock } fails { worklog.core.Tracker.Error } {
     let base = std.text.strip_suffix(site, "/") ?? site.clone()
-    let request = http.ClientRequest.get("$base/rest/api/3/issue/$key?fields=summary,issuetype,parent,status")
+    let request = http.ClientRequest.get("$base/rest/api/3/$path")
         .with_timeout(TIME_LIMITS)
         .with_max_response_bytes(MAX_ANSWER_BYTES)
     let filled = try {
@@ -130,11 +164,8 @@ priv fn ask(site: str, auth: std.Redacted<str>, key: str) -> worklog.core.Lookup
         request.headers.set("Accept", "application/json")?
     }
     // The error itself says which byte of the login is wrong.
-    if filled.is_err() { return .Failed { message: "the email address or the token can't be sent to Jira" } }
-    match (try send(request)) {
-        .Ok(response) => lookup_of(response, key),
-        .Err(e) => .Failed { message: failure_of(e, key) },
-    }
+    if filled.is_err() { fail worklog.core.Tracker.Error { message: "the email address or the token can't be sent to Jira" } }
+    send(request) catch { e => fail worklog.core.Tracker.Error { message: failure_of(e, what) } }
 }
 
 /// Sends a request, again after a wait when Jira is busy or broken, or the connection fails or drops. Redirects aren't
@@ -169,15 +200,15 @@ priv fn lookup_of(response: http.ClientResponse, key: str) -> worklog.core.Looku
             }
         },
         404 => .Missing,
-        401 | 403 => .Failed { message: "Jira refused the login: check tracker.jira.email and the token" },
+        401 | 403 => .Failed { message: "$REFUSED: check tracker.jira.email and the token" },
         status => .Failed { message: "Jira answered $status for $key" },
     }
 }
 
-/// Why there is no answer about `key`. The details of an error can quote what was sent or received, so they
+/// Why there is no answer about `what`. The details of an error can quote what was sent or received, so they
 /// are left out, except those of a connection that was never made.
-priv fn failure_of(e: http.ClientError, key: str) -> str {
-    let .Request { kind, .. } = e else { return "Jira's answer for $key is too long or damaged" }
+priv fn failure_of(e: http.ClientError, what: str) -> str {
+    let .Request { kind, .. } = e else { return "Jira's answer for $what is too long or damaged" }
     let why = match kind {
         .Dns { .. } => "its address can't be found",
         .Connect { detail } => detail.clone(),
@@ -185,7 +216,7 @@ priv fn failure_of(e: http.ClientError, key: str) -> str {
         .Timeout { .. } => "it takes too long",
         _ => "the connection failed",
     }
-    "can't reach Jira for $key: $why"
+    "can't reach Jira for $what: $why"
 }
 
 /// The parts of an answer that matter.

@@ -256,8 +256,17 @@ pub enum Lookup {
     Failed { message: str }
 }
 
+/// Why the tracker can't be used, in words for the user. It never holds a secret.
+@derive(Eq, Show)
+pub struct Tracker.Error {
+    pub message: str
+}
+
 /// Where tickets are described.
 pub shareable service Tracker {
+    /// Fails when the tracker can't be reached or doesn't accept the login. Without this check, every ticket could seem
+    /// to be missing.
+    fn check_login() fails { Tracker.Error };
     /// Looks up one ticket by its key. This can take a while.
     fn issue(key: str) -> Lookup;
 }

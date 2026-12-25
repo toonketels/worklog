@@ -384,7 +384,7 @@ needs {
     std.os.Libc, std.tasks.Tasks,
 } fails { Fault } {
     let done = std.sync.WaitFlag.new()
-    let out: Result<(u64, u64), Fault> = scope {
+    let out: Result<Tally, Fault> = scope {
         let t = fork { draw_status(done, look.status) }
         let r = try sync_tickets(scope_)
         done.notify_all()
@@ -392,13 +392,20 @@ needs {
         r
     }
     std.sync.WaitFlag.close(move done)
-    let (synced, missing) = out?
-    say("synced $synced tickets, $missing recorded missing\n")?
+    let tally = out?
+    say("synced ${tally.synced} tickets, ${tally.missing} recorded missing\n${not_found_text(tally)}")?
     let skipped = unusable_keys() catch { e => fail .Store(worklog.store.Error.of(e)) }
     if !skipped.is_empty() {
         let keys = worklog.core.one_line(std.text.join(skipped, ", "))
         say("skipped ${skipped.len()} assigned by hand whose key isn't valid: $keys\n")?
     }
+}
+
+/// A line about the tickets that the tracker doesn't show, when there are any.
+priv fn not_found_text(t: Tally) -> str {
+    if t.missing + t.kept == 0 { return "" }
+    let kept = if t.kept == 0 { "" } else { "; ${t.kept} keep what was stored before" }
+    "not found: ${t.missing + t.kept}. Jira doesn't have them, or hides them from this login$kept. To ask about all again: worklog jira-sync --refresh\n"
 }
 
 /// Shows the hours in a range of days.

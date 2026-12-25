@@ -252,7 +252,7 @@ project_keys = ["<your-project-key>"]
 # A list of the issue types whose hours can be added to their parent.
 subtask_types = ["Sub-task"]
 
-# A program that prints the API token, as a list with its arguments. Used when JIRA_API_TOKEN is not set.
+# A program that prints the API token, as a list with its arguments. It can't read from standard input. Used when JIRA_API_TOKEN is not set.
 # token_command = ["security", "find-generic-password", "-s", "worklog-jira", "-w"]
 
 """.trim_start()

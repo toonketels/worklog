@@ -109,7 +109,7 @@ Looking things up in Jira is optional, but keep the table `[tracker.jira]`: it h
 - Set the environment variable `JIRA_API_TOKEN`. If you type the token in a command, it ends up in your shell history, and worklog reads that.
 - Set `token_command` to a program that prints the token, for example from a password manager. `worklog help config` shows how to use the macOS Keychain.
 
-The variable goes before the command. worklog never stores the token, and refuses a config with a `token` setting.
+The variable goes before the command. If Jira doesn't accept your login, `jira-sync` tells you so and stores nothing. worklog never stores the token, and refuses a config with a `token` setting.
 
 ## Your data
 

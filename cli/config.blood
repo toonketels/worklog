@@ -124,7 +124,7 @@ pub const SETTINGS: [Setting; 15] = [
     Setting {
         name: "tracker.jira.token_command",
         default: "",
-        doc: "A program that prints the API token, as a list with its arguments. Used when JIRA_API_TOKEN is not set.",
+        doc: "A program that prints the API token, as a list with its arguments. It can't read from standard input. Used when JIRA_API_TOKEN is not set.",
     },
 ]
 

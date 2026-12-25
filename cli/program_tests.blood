@@ -642,6 +642,11 @@ priv fn on_ticket(key: str, status: u16, body: str) needs { http.ClientStubCtrl 
     http.ClientStubCtrl.on_get("/rest/api/3/issue/$key", status, body)
 }
 
+/// Makes Jira answer the question whose login it is.
+priv fn on_login(status: u16) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_get("/rest/api/3/myself", status, "{}")
+}
+
 /// The logins that Jira was sent, without repeats.
 priv fn logins() -> Vec<str> needs { http.ClientStubCtrl } {
     let all = [request.headers.get("Authorization") ?? "" for request in http.ClientStubCtrl.requests()]
@@ -654,6 +659,7 @@ test "jira-sync takes the token from the environment, else from the command, and
         at_home()?
         configure("", "$JIRA_LOGIN$TOKEN_SETTING")?
         commit_all([("2026-05-04T09:00:00Z", "PROJ-1: x"), ("2026-05-05T09:00:00Z", "PROJ-2: x")])?
+        on_login(200)
         on_ticket("PROJ-1", 200, answer("PROJ-1"))
         on_ticket("PROJ-2", 404, "")
         for line in ["update", "attribute", "compute", "resolve", "report", "label", "explain 2026-05-04", "db path", "help"] {
@@ -661,7 +667,7 @@ test "jira-sync takes the token from the environment, else from the command, and
         }
         assert noted("/ran") == "" && http.ClientStubCtrl.request_count() == 0
 
-        assert go("jira-sync") == ok("synced 1 tickets, 1 recorded missing\n")
+        assert go("jira-sync") == ok("synced 1 tickets, 1 recorded missing\n${not_found(1, "")}")
         assert noted("/ran") == "get-token jira\n"
         assert logins() == ["Basic ${std.enc.base64_str("ada@example.com:from-command", .Standard)}"]
         assert go("report").out.contains("A story")
@@ -669,9 +675,49 @@ test "jira-sync takes the token from the environment, else from the command, and
         http.ClientStubCtrl.clear_requests()
         std.sys.Env.Test.set("JIRA_API_TOKEN", "from-env")
         assert go("jira-sync") == ok("synced 1 tickets, 0 recorded missing\n")
-        assert go("jira-sync --refresh") == ok("synced 1 tickets, 1 recorded missing\n")
+        assert go("jira-sync --refresh") == ok("synced 1 tickets, 1 recorded missing\n${not_found(1, "")}")
         assert noted("/ran") == "get-token jira\n"
         assert logins() == ["Basic ${std.enc.base64_str("ada@example.com:from-env", .Standard)}"]
+    }
+}
+
+/// The line about tickets that weren't found.
+priv fn not_found(count: u64, kept: str) -> str {
+    "not found: $count. Jira doesn't have them, or hides them from this login$kept. To ask about all again: worklog jira-sync --refresh\n"
+}
+
+test "jira-sync keeps the title of a ticket that Jira no longer shows" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", JIRA_LOGIN)?
+        std.sys.Env.Test.set("JIRA_API_TOKEN", "x")
+        commit_all([("2026-05-04T09:00:00Z", "PROJ-1: x"), ("2026-05-05T09:00:00Z", "PROJ-2: x")])?
+        assert go("attribute").code == 0
+        on_login(200)
+        on_ticket("PROJ-1", 200, answer("PROJ-1"))
+        on_ticket("PROJ-2", 200, answer("PROJ-2"))
+        assert go("jira-sync") == ok("synced 2 tickets, 0 recorded missing\n")
+        http.ClientStubCtrl.clear_routes()
+        on_login(200)
+        on_ticket("PROJ-1", 404, "")
+        on_ticket("PROJ-2", 200, answer("PROJ-2"))
+        assert go("jira-sync") == ok("synced 1 tickets, 0 recorded missing\n${not_found(1, "; 1 keep what was stored before")}")
+        assert go("report").out.contains("PROJ-1  A story")
+    }
+}
+
+test "jira-sync stops before it stores anything when the login is wrong" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", JIRA_LOGIN)?
+        std.sys.Env.Test.set("JIRA_API_TOKEN", "s3cret")
+        commit_all([("2026-05-04T09:00:00Z", "PROJ-1: x")])?
+        assert go("attribute").code == 0
+        on_login(401)
+        on_ticket("PROJ-1", 404, "")
+        assert go("jira-sync") == refused("Jira refused the login; check tracker.jira.site, tracker.jira.email and the token")
+        assert http.ClientStubCtrl.request_count() == 1
+        provide { sql.sqlite.Open(DB, .{}) } { assert worklog.store.all_tickets()?.len() == 0 }
     }
 }
 
@@ -701,6 +747,7 @@ test "jira-sync without a login or an answer fails" {
         std.sys.Env.Test.set("JIRA_API_TOKEN", "s3cret")
         commit_all([("2026-05-04T09:00:00Z", "PROJ-1: x"), ("2026-05-04T09:00:01Z", "PROJ-2: x")])?
         assert go("attribute").code == 0
+        on_login(200)
         on_ticket("PROJ-1", 200, answer("PROJ-1"))
         on_ticket("PROJ-2", 401, "")
         assert go("jira-sync") == refused("Jira refused the login: check tracker.jira.email and the token")

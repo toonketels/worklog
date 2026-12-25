@@ -147,7 +147,7 @@ pub fn commands() -> Vec<CommandDoc> {
         },
         CommandDoc {
             name: "jira-sync",
-            description: "Optional. Looks up the title, the type and the parent of your tickets in Jira, so that reports show titles and `--group-by story` works. $TOKEN When a lookup fails the command stops, but what it stored before stays.",
+            description: "Optional. Looks up the title, the type and the parent of your tickets in Jira, so that reports show titles and `--group-by story` works. $TOKEN jira-sync first checks the site, the email address and the token, and stores nothing when Jira doesn't accept them. When a lookup fails later the command stops, but what it stored before stays. A ticket that Jira no longer shows keeps its stored title.",
             examples: ["worklog jira-sync", "worklog jira-sync --refresh"],
             effects: [.Network],
             modes: [

@@ -136,6 +136,57 @@ test "a refused login says what to check" {
     }
 }
 
+/// Checks the login when Jira gives `replies`. Returns the message, empty when it is accepted, and the number of requests.
+priv fn check_with(replies: Vec<http.StubReply>) -> (str, u64)
+needs { std.sys.Fs, std.sys.Clock, http.Client, http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_requests()
+    provide { NoteWaits, InTurn(replies) } {
+        let message = match (try ask_login(SITE, auth())) {
+            .Ok(_) => "",
+            .Err(e) => e.message.clone(),
+        }
+        (message, http.ClientStubCtrl.request_count())
+    }
+}
+
+test "the login check asks who the user is, by the rules of a lookup" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.set_default_reply(.Some(reply(200, "{}")))
+        for site in [SITE, "$SITE/"] {
+            provide { worklog.core.Tracker.Jira(site, auth()) } { worklog.core.Tracker.check_login()? }
+        }
+        assert http.ClientStubCtrl.request_count() == 2
+        for request in http.ClientStubCtrl.requests() {
+            assert request.method == .Get
+            assert request.url == "https://example.atlassian.net/rest/api/3/myself"
+            assert request.headers.get("Authorization") == .Some("Basic $ENCODED")
+            assert request.max_response_bytes == MAX_ANSWER_BYTES
+            assert request.timeout == TIME_LIMITS
+        }
+        provide { worklog.core.Tracker.Jira("http://example.atlassian.net", auth()) } {
+            assert (try worklog.core.Tracker.check_login()).err() == .Some(worklog.core.Tracker.Error { message: UNSAFE_SITE })
+        }
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "a login that isn't accepted says what to check, and no secret" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let what = "; check tracker.jira.site, tracker.jira.email and the token"
+        let secret = "s3cret $ENCODED"
+        let moved = reply_with(302, "Location", "https://other.example/x")?
+        assert check_with([reply(401, secret)]) == ("Jira refused the login$what", 1)
+        assert check_with([reply(403, secret)]) == ("Jira refused the login$what", 1)
+        assert check_with([reply(404, secret)]) == ("Jira answered 404 for the login check$what", 1)
+        assert check_with([reply(204, "")]) == ("Jira answered 204 for the login check$what", 1)
+        assert check_with([moved]) == ("Jira answered 302 for the login check$what", 1)
+        assert check_with([reply(500, secret)]) == ("Jira answered 500 for the login check$what", 4)
+        assert check_with([reply(503, ""), reply(200, "{}")]) == ("", 2)
+        let gone: http.StubReply = .Err { kind: .Dns { host: "example.atlassian.net", detail: "s3cret" } }
+        assert check_with([gone]) == ("can't reach Jira for the login check: its address can't be found$what", 4)
+    }
+}
+
 test "a busy or broken Jira is asked again, at most four times" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let good = reply(200, issue_json("PROJ-1"))
