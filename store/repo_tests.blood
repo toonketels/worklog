@@ -1,0 +1,544 @@
+namespace worklog.store
+
+priv fn instant(s: str) -> std.time.Timestamp fails { std.Malformed } {
+    worklog.core.parse_ts(s)?
+}
+
+priv fn matcher() -> worklog.core.TicketMatcher fails { worklog.core.TicketMatcher.Error } {
+    worklog.core.TicketMatcher.new(["PROJ"])?
+}
+
+/// A commit in `repo`.
+priv fn commit(id: str, repo: str) -> worklog.core.RawEvent fails { std.Malformed } {
+    worklog.core.RawEvent {
+        external_id: id.clone()
+        at: instant("2026-07-01T10:00:00Z")?
+        repo: .Some(repo.clone())
+        kind: "commit"
+        detail: "detail $id"
+        context: Map.new()
+    }
+}
+
+priv fn save(
+    source: str,
+    e: worklog.core.RawEvent,
+    how: worklog.core.OnConflict,
+) needs { sql.Db } fails { sql.Error, worklog.core.TicketMatcher.Error } {
+    let m = matcher()?
+    sql.tx_write { mut tx => save_event(tx, source, e, how, m)? }?
+}
+
+/// Saves the commit `id` and returns its row id.
+priv fn saved(id: str) -> i64 needs { sql.Db } fails { sql.Error, std.Malformed, worklog.core.TicketMatcher.Error } {
+    save("git", commit(id, "alpha")?, .Keep)?
+    let key = "git:$id"
+    sql"SELECT id FROM events WHERE natural_key = $key".scalar<i64>()?
+}
+
+priv fn context(pairs: Vec<(str, str)>) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for pair in pairs { m.insert(pair.0.clone(), pair.1.clone()) }
+    m
+}
+
+/// Each row of `query` as one text, its columns as SQL literals, so that NULL, '' and 0 differ.
+priv fn literals(table: str, columns: [str]) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let quoted = ["quote(\"$column\")" for column in columns]
+    sql.column<str>(sql.unsafe_raw("SELECT ${std.text.join(quoted, " || ',' || ")} FROM $table ORDER BY rowid"))?
+}
+
+test "Keep ignores an event that is already stored" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        save("git", commit("abc", "alpha")?, .Keep)?
+        save("git", worklog.core.RawEvent { detail: "other", ..commit("abc", "proj_1")? }, .Keep)?
+        let events = all_events()?
+        assert events.len() == 1
+        assert events[0].natural_key == "git:abc"
+        assert events[0].source == "git"
+        assert events[0].detail == "detail abc"
+        assert events[0].repo == .Some("alpha")
+        assert events[0].at == instant("2026-07-01T10:00:00Z")?
+        assert events[0].context.is_empty()
+    }
+}
+
+test "UpgradeRepo replaces only a repo without a ticket by one with a ticket" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        for (repo, stored) in [
+            ("alpha", "alpha"),
+            ("my-app", "alpha"),
+            ("alpha-proj_12_login", "alpha-proj_12_login"),
+            ("alpha-2", "alpha-proj_12_login"),
+            ("alpha-proj_99_x", "alpha-proj_12_login"),
+        ] {
+            let e = worklog.core.RawEvent { detail: "from $repo", ..commit("abc", repo)? }
+            save("git", e, .UpgradeRepo)?
+            let events = all_events()?
+            assert events.len() == 1
+            assert events[0].repo == .Some(stored.clone())
+            assert events[0].detail == "from alpha"
+        }
+    }
+}
+
+test "UpgradeRepo fills in a missing repo, and never removes one" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let bare = worklog.core.RawEvent { repo: .None, ..commit("abc", "")? }
+        save("git", bare, .UpgradeRepo)?
+        save("git", commit("abc", "alpha")?, .UpgradeRepo)?
+        assert all_events()?[0].repo == .None
+        save("git", commit("abc", "alpha-proj_1")?, .UpgradeRepo)?
+        save("git", bare, .UpgradeRepo)?
+        assert all_events()?[0].repo == .Some("alpha-proj_1")
+    }
+}
+
+test "RefreshDetail updates context and detail, and nothing else" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let first = worklog.core.RawEvent {
+            kind: "prompt"
+            detail: "old"
+            context: context([("mentions", "PROJ-1")])
+            ..commit("s:u", "alpha")?
+        }
+        save("claude", first, .RefreshDetail)?
+        let better = context([("branch", "PROJ-2-x"), ("mentions", "PROJ-1")])
+        let second = worklog.core.RawEvent {
+            at: instant("2026-07-02T10:00:00Z")?
+            repo: .Some("my-app-proj_1")
+            kind: "other"
+            detail: "new"
+            context: better.clone()
+            ..first
+        }
+        save("claude", second, .RefreshDetail)?
+        let events = all_events()?
+        assert events.len() == 1
+        assert events[0].detail == "new"
+        assert events[0].context == better
+        assert events[0].repo == .Some("alpha")
+        assert events[0].kind == "prompt"
+        assert events[0].at == first.at
+
+        save("claude", worklog.core.RawEvent { context: Map.new(), ..second }, .RefreshDetail)?
+        assert literals("events", ["context"])? == ["NULL"]
+    }
+}
+
+test "events are ordered by time, source and key" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let late = worklog.core.RawEvent { at: instant("2026-07-01T10:00:00.001Z")?, ..commit("a", "alpha")? }
+        save("claude", late, .Keep)?
+        save("git", commit("c", "alpha")?, .Keep)?
+        save("git", commit("b", "alpha")?, .Keep)?
+        save("claude", commit("d", "alpha")?, .Keep)?
+        assert [e.natural_key.clone() for e in all_events()?] == ["claude:d", "git:b", "git:c", "claude:a"]
+    }
+}
+
+test "events are written as text with NULL for what is missing" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let columns = ["natural_key", "ts", "source", "repo", "kind", "detail", "context"]
+        let empty = worklog.core.RawEvent { repo: .None, detail: "", ..commit("a", "")? }
+        save("git", empty, .Keep)?
+        let full = worklog.core.RawEvent {
+            at: instant("2026-07-01T10:00:00.120+02:00")?
+            repo: .Some("")
+            context: context([("mentions", "PROJ-1"), ("branch", "a;b")])
+            ..commit("b", "")?
+        }
+        save("claude", full, .Keep)?
+        assert literals("events", columns)? == [
+            "'git:a','2026-07-01T10:00:00.000Z','git',NULL,'commit','',NULL",
+            "'claude:b','2026-07-01T08:00:00.120Z','claude','','commit','detail b','branch=a_b;mentions=PROJ-1'",
+        ]
+    }
+}
+
+test "an automatic row is the current attribution" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let at = instant("2026-07-01T10:00:00Z")?
+        for (id, confidence) in [("a", worklog.core.Confidence.High), ("b", .Med), ("c", .Low)] {
+            let event_id = saved(id)?
+            let row = worklog.core.AutoRow { event_id, ticket: "PROJ-1", reason: "commit-prefix", confidence }
+            sql.tx_write { mut tx => save_auto(tx, row, at)? }?
+            assert current_attributions()?.get(event_id)? == worklog.core.Attribution {
+                event_id
+                work: .Ticket("PROJ-1")
+                reason: "commit-prefix"
+                basis: .Auto(confidence)
+            }
+        }
+        assert current_attributions()?.len() == 3
+        assert literals("auto_attributions", ["event_id", "ticket", "reason", "confidence", "attributed_at"])? == [
+            "1,'PROJ-1','commit-prefix','high','2026-07-01T10:00:00.000Z'",
+            "2,'PROJ-1','commit-prefix','med','2026-07-01T10:00:00.000Z'",
+            "3,'PROJ-1','commit-prefix','low','2026-07-01T10:00:00.000Z'",
+        ]
+    }
+}
+
+test "an automatic row replaces the previous one, and delete_auto removes them all" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let event_id = saved("a")?
+        let first = worklog.core.AutoRow { event_id, ticket: "PROJ-1", reason: "mentions", confidence: .Med }
+        let second = worklog.core.AutoRow { event_id, ticket: "PROJ-2", reason: "repo-day", confidence: .Low }
+        sql.tx_write { mut tx =>
+            save_auto(tx, first, instant("2026-07-01T10:00:00Z")?)?
+            save_auto(tx, second, instant("2026-07-02T10:00:00Z")?)?
+        }?
+        assert literals("auto_attributions", ["event_id", "ticket", "reason", "confidence", "attributed_at"])? == [
+            "1,'PROJ-2','repo-day','low','2026-07-02T10:00:00.000Z'",
+        ]
+        sql.tx_write { mut tx => delete_auto(tx)? }?
+        assert current_attributions()?.is_empty()
+    }
+}
+
+test "a decision wins over an automatic row, also when it says no ticket" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let at = instant("2026-07-01T10:00:00Z")?
+        let event_id = saved("a")?
+        let row = worklog.core.AutoRow { event_id, ticket: "PROJ-1", reason: "mentions", confidence: .Low }
+        sql.tx_write { mut tx =>
+            save_auto(tx, row, at)?
+            append_decision(tx, event_id, .Other, "not work", at)?
+        }?
+        assert current_attributions()?.get(event_id)? == worklog.core.Attribution {
+            event_id
+            work: .Other
+            reason: "not work"
+            basis: .Manual
+        }
+    }
+}
+
+test "the last decision counts and the earlier ones are kept" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let at = instant("2026-07-01T10:00:00Z")?
+        let event_id = saved("a")?
+        sql.tx_write { mut tx =>
+            append_decision(tx, event_id, .Ticket("PROJ-1"), "first", at)?
+            append_decision(tx, event_id, .Ticket("PROJ-2"), "second", at)?
+        }?
+        assert current_attributions()?.get(event_id)?.work == .Ticket("PROJ-2")
+        sql.tx_write { mut tx => append_decision(tx, event_id, .Other, "", at)? }?
+        assert literals("decisions", ["id", "event_id", "action", "ticket", "reason", "decided_at"])? == [
+            "1,1,'assign','PROJ-1','first','2026-07-01T10:00:00.000Z'",
+            "2,1,'assign','PROJ-2','second','2026-07-01T10:00:00.000Z'",
+            "3,1,'assign',NULL,'','2026-07-01T10:00:00.000Z'",
+        ]
+    }
+}
+
+/// A `clear` decision. worklog reads these but has no command that writes them.
+priv fn clear(event_id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO decisions (event_id, action, ticket, reason, decided_at) VALUES ($event_id, 'clear', NULL, 'undo', '2026-07-01T10:00:00.000Z')".exec()?
+}
+
+test "clearing a decision falls back to the automatic row, or to nothing" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let at = instant("2026-07-01T10:00:00Z")?
+        let a = saved("a")?
+        let b = saved("b")?
+        let row = worklog.core.AutoRow { event_id: a, ticket: "PROJ-1", reason: "commit-prefix", confidence: .High }
+        sql.tx_write { mut tx =>
+            save_auto(tx, row, at)?
+            append_decision(tx, a, .Ticket("PROJ-9"), "manual", at)?
+            append_decision(tx, b, .Ticket("PROJ-9"), "manual", at)?
+        }?
+        clear(a)?
+        clear(b)?
+        let current = current_attributions()?
+        assert current.len() == 1
+        assert current.get(a)?.work == .Ticket("PROJ-1")
+        assert current.get(a)?.basis == .Auto(.High)
+    }
+}
+
+test "a failed transaction writes nothing" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let at = instant("2026-07-01T10:00:00Z")?
+        let event_id = saved("a")?
+        let failed = try sql.tx_write { mut tx =>
+            append_decision(tx, event_id, .Other, "kept only with the next", at)?
+            append_decision(tx, 999, .Other, "no such event", at)?
+        }
+        assert failed is .Err(.ForeignKeyViolation)
+        assert current_attributions()?.is_empty()
+    }
+}
+
+/// Ten minutes on `day`, for event `event_id`.
+priv fn interval(day: str, event_id: i64, verdict: worklog.core.Verdict) -> worklog.core.Interval fails { std.Malformed } {
+    worklog.core.Interval {
+        day: worklog.core.Day.parse(day)?
+        block_id: "$day#1"
+        start: instant("${day}T10:00:00Z")?
+        end: instant("${day}T10:10:00Z")?
+        seconds: 600
+        verdict: verdict.clone()
+        event_id
+    }
+}
+
+priv fn replace(rows: Vec<worklog.core.Interval>) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx => replace_intervals(tx, rows)? }?
+}
+
+test "intervals are replaced as a whole and read by day, both ends included" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        replace([
+            interval(day, 1, .Unresolved)? for day in ["2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04"]
+        ])?
+        let from = worklog.core.Day.parse("2026-05-02")?
+        let to = worklog.core.Day.parse("2026-05-03")?
+        assert [i.day.to_str() for i in intervals_between(from, to)?] == ["2026-05-02", "2026-05-03"]
+        replace([interval("2026-05-09", 1, .Unresolved)?])?
+        let all = intervals_between(worklog.core.Day.parse("2026-01-01")?, worklog.core.Day.parse("2026-12-31")?)?
+        assert all == [interval("2026-05-09", 1, .Unresolved)?]
+    }
+}
+
+test "intervals are ordered by day, block and start, as text" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let base = interval("2026-05-04", 1, .Unresolved)?
+        let later = worklog.core.Interval { start: instant("2026-05-04T10:05:00Z")?, event_id: 2, ..base.clone() }
+        let second = worklog.core.Interval { block_id: "2026-05-04#2", event_id: 3, ..base.clone() }
+        let tenth = worklog.core.Interval { block_id: "2026-05-04#10", event_id: 4, ..base.clone() }
+        let next_day = interval("2026-05-05", 5, .Unresolved)?
+        replace([next_day, second, tenth, later, base])?
+        let read = intervals_between(worklog.core.Day.parse("2026-05-04")?, worklog.core.Day.parse("2026-05-05")?)?
+        assert [i.event_id for i in read] == [1, 2, 4, 3, 5]
+    }
+}
+
+test "every verdict survives a save and load" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let verdicts: Vec<worklog.core.Verdict> = [.Unresolved]
+        for work in [worklog.core.Work.Ticket("PROJ-1"), .Other] {
+            for basis in [worklog.core.Basis.Manual, .Auto(.High), .Auto(.Med), .Auto(.Low)] {
+                verdicts.push(.Resolved { work: work.clone(), basis, anchor: 5 })
+            }
+        }
+        for verdict in verdicts {
+            let row = interval("2026-05-04", 6, verdict)?
+            replace([row.clone()])?
+            assert intervals_between(row.day, row.day)? == [row]
+        }
+    }
+}
+
+test "verdicts are written in their columns" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        replace([
+            interval("2026-05-04", 5, .Resolved { work: .Ticket("PROJ-1"), basis: .Auto(.Med), anchor: 5 })?,
+            interval("2026-05-05", 6, .Resolved { work: .Other, basis: .Manual, anchor: 5 })?,
+            interval("2026-05-06", 7, .Unresolved)?,
+        ])?
+        assert literals("intervals", [
+            "day", "block_id", "start", "end", "seconds",
+            "ticket", "status", "method", "confidence", "event_id", "anchor_event_id",
+        ])? == [
+            "'2026-05-04','2026-05-04#1','2026-05-04T10:00:00.000Z','2026-05-04T10:10:00.000Z',600,'PROJ-1','ticket','auto','med',5,5",
+            "'2026-05-05','2026-05-05#1','2026-05-05T10:00:00.000Z','2026-05-05T10:10:00.000Z',600,NULL,'non-feature','manual','high',6,5",
+            "'2026-05-06','2026-05-06#1','2026-05-06T10:00:00.000Z','2026-05-06T10:10:00.000Z',600,NULL,'unresolved',NULL,NULL,7,NULL",
+        ]
+    }
+}
+
+test "an interval that fits no verdict is an error" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let day = worklog.core.Day.parse("2026-05-04")?
+        // ticket, status, method, confidence, event_id, anchor_event_id
+        for (columns, fits) in [
+            ("'PROJ-1', 'ticket', 'auto', 'high', 1, 1", true),
+            ("NULL, 'ticket', 'auto', 'high', 1, 1", false),
+            ("'PROJ-1', 'ticket', NULL, 'high', 1, 1", false),
+            ("'PROJ-1', 'ticket', 'auto', NULL, 1, 1", false),
+            ("'PROJ-1', 'ticket', 'auto', 'high', 1, NULL", false),
+            ("'PROJ-1', 'ticket', 'auto', 'high', NULL, 1", false),
+            ("'PROJ-1', 'ticket', 'manual', 'low', 1, 1", false),
+            ("'PROJ-1', 'ticket', 'guess', 'high', 1, 1", false),
+            ("'PROJ-1', 'ticket', 'auto', 'sure', 1, 1", false),
+            ("'PROJ-1', 'done', 'auto', 'high', 1, 1", false),
+            ("'PROJ-1', 'non-feature', 'auto', 'high', 1, 1", false),
+            ("NULL, 'unresolved', NULL, NULL, 1, NULL", true),
+            ("'PROJ-1', 'unresolved', NULL, NULL, 1, NULL", false),
+            ("NULL, 'unresolved', 'auto', NULL, 1, NULL", false),
+            ("NULL, 'unresolved', NULL, 'high', 1, NULL", false),
+            ("NULL, 'unresolved', NULL, NULL, 1, 1", false),
+            ("NULL, 'unresolved', NULL, NULL, NULL, NULL", false),
+        ] {
+            sql.exec_script("DELETE FROM intervals")?
+            sql.exec_script("INSERT INTO intervals VALUES ('2026-05-04', '2026-05-04#1', '2026-05-04T10:00:00.000Z', '2026-05-04T10:10:00.000Z', 600, $columns)")?
+            let read = try intervals_between(day, day)
+            if fits {
+                assert read.is_ok()
+            } else {
+                assert read is .Err(.Decode)
+            }
+        }
+    }
+}
+
+test "saving a ticket again overwrites it" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let bare = worklog.core.Ticket {
+            key: "PROJ-1"
+            summary: .None
+            kind: .None
+            parent_key: .None
+            status: .None
+            synced_at: "2026-07-01T10:00:00.000Z"
+        }
+        let columns = ["key", "summary", "type", "parent_key", "status", "synced_at"]
+        sql.tx_write { mut tx => save_ticket(tx, bare)? }?
+        assert literals("tickets", columns)? == ["'PROJ-1',NULL,NULL,NULL,NULL,'2026-07-01T10:00:00.000Z'"]
+        let full = worklog.core.Ticket {
+            summary: .Some("Sign in")
+            kind: .Some("Story")
+            parent_key: .Some("PROJ-9")
+            status: .Some("Done")
+            synced_at: "2026-07-02T10:00:00.000Z"
+            ..bare
+        }
+        sql.tx_write { mut tx => save_ticket(tx, full)? }?
+        assert literals("tickets", columns)? == ["'PROJ-1','Sign in','Story','PROJ-9','Done','2026-07-02T10:00:00.000Z'"]
+        let tickets = all_tickets()?
+        assert tickets.len() == 1
+        assert tickets.get("PROJ-1")? == full
+    }
+}
+
+/// The labels as `ticket key=value`, in the order of the map.
+priv fn labels() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let found: Vec<str> = []
+    for ticket in all_labels()?.entries() {
+        for label in ticket.1.entries() { found.push("${ticket.0} ${label.0}=${label.1}") }
+    }
+    found
+}
+
+test "a ticket has one value for each label key" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        assert labels()? == []
+        sql.tx_write { mut tx =>
+            set_label(tx, "PROJ-2", "shape", "round")?
+            set_label(tx, "PROJ-1", "colour", "green")?
+            set_label(tx, "PROJ-1", "colour", "red")?
+            set_label(tx, "PROJ-1", "animal", "otter")?
+        }?
+        assert labels()? == ["PROJ-1 animal=otter", "PROJ-1 colour=red", "PROJ-2 shape=round"]
+    }
+}
+
+test "a label is removed by key, or only when it has the given value" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        sql.tx_write { mut tx =>
+            set_label(tx, "PROJ-1", "colour", "green")?
+            set_label(tx, "PROJ-2", "colour", "green")?
+            set_label(tx, "PROJ-2", "shape", "round")?
+            remove_label(tx, "PROJ-1", "colour", .Some("blue"))?
+        }?
+        assert labels()?.len() == 3
+        sql.tx_write { mut tx => remove_label(tx, "PROJ-1", "colour", .Some("green"))? }?
+        assert labels()? == ["PROJ-2 colour=green", "PROJ-2 shape=round"]
+        sql.tx_write { mut tx => remove_label(tx, "PROJ-2", "shape", .None)? }?
+        sql.tx_write { mut tx => remove_label(tx, "PROJ-2", "shape", .None)? }?
+        assert labels()? == ["PROJ-2 colour=green"]
+    }
+}
+
+test "label keys are distinct and sorted" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        sql.tx_write { mut tx =>
+            set_label(tx, "PROJ-2", "shape", "round")?
+            set_label(tx, "PROJ-1", "colour", "green")?
+            set_label(tx, "PROJ-2", "colour", "red")?
+        }?
+        assert label_keys()? == ["colour", "shape"]
+    }
+}
+
+test "a database filled earlier is read as it is" {
+    provide { sql.sqlite.Memory } {
+        for migration in MIGRATIONS { sql.exec_script(migration.script)? }
+        sql.exec_script("PRAGMA user_version = 3")?
+        sql.exec_script("""
+            INSERT INTO events VALUES (1, 'git:abc', '2026-05-04T09:10:00.000Z', 'git', 'alpha', 'commit', 'PROJ-1 start', NULL);
+            INSERT INTO events VALUES (2, 'claude:s:u', '2026-05-04T09:20:00.500Z', 'claude', 'my-app', 'prompt', 'continue', 'branch=PROJ-2-x;mentions=PROJ-1,OPS-3');
+            INSERT INTO events VALUES (3, 'zsh:1777886400:da39', '2026-05-04T09:20:00.500Z', 'zsh', NULL, 'command', 'git status', NULL);
+            INSERT INTO auto_attributions VALUES (1, 'PROJ-1', 'commit-prefix', 'high', '2026-05-05T08:00:00.000Z');
+            INSERT INTO auto_attributions VALUES (2, 'PROJ-2', 'branch:PROJ-2-x', 'high', '2026-05-05T08:00:00.000Z');
+            INSERT INTO decisions VALUES (1, 2, 'assign', NULL, 'resolved:block', '2026-05-05T09:00:00.000Z');
+            INSERT INTO tickets VALUES ('PROJ-1', 'Sign in', 'Story', NULL, 'Done', '2026-05-05T10:00:00.000Z');
+            INSERT INTO intervals VALUES ('2026-05-04', '2026-05-04#1', '2026-05-04T09:05:00.000Z', '2026-05-04T09:10:00.000Z', 300, 'PROJ-1', 'ticket', 'auto', 'high', 1, 1);
+            INSERT INTO intervals VALUES ('2026-05-04', '2026-05-04#1', '2026-05-04T09:10:00.000Z', '2026-05-04T09:20:00.500Z', 620, NULL, 'non-feature', 'manual', 'high', 2, 2);
+            INSERT INTO labels VALUES ('PROJ-1', 'shape', 'round');
+            """)?
+        migrate()?
+
+        let events = all_events()?
+        assert [e.id for e in events] == [1, 2, 3]
+        assert events[0] == worklog.core.Event {
+            id: 1
+            natural_key: "git:abc"
+            at: instant("2026-05-04T09:10:00Z")?
+            source: "git"
+            repo: .Some("alpha")
+            kind: "commit"
+            detail: "PROJ-1 start"
+            context: Map.new()
+        }
+        assert events[1].context == context([("branch", "PROJ-2-x"), ("mentions", "PROJ-1,OPS-3")])
+        assert events[2].repo == .None
+
+        let current = current_attributions()?
+        assert current.len() == 2
+        assert current.get(1)?.basis == .Auto(.High)
+        assert current.get(2)?.work == .Other
+        assert current.get(2)?.basis == .Manual
+
+        let day = worklog.core.Day.parse("2026-05-04")?
+        assert [i.verdict.clone() for i in intervals_between(day, day)?] == [
+            .Resolved { work: .Ticket("PROJ-1"), basis: .Auto(.High), anchor: 1 },
+            .Resolved { work: .Other, basis: .Manual, anchor: 2 },
+        ]
+        assert all_tickets()?.get("PROJ-1")?.kind == .Some("Story")
+        assert labels()? == ["PROJ-1 shape=round"]
+    }
+}
+
+test "text that is not a time or a known word is an error" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        sql.exec_script("INSERT INTO events VALUES (1, 'git:a', '2026-05-04T09:10:00.000Z', 'git', NULL, 'commit', '', NULL)")?
+        sql.exec_script("INSERT INTO auto_attributions VALUES (1, 'PROJ-1', 'mentions', 'sure', '2026-05-04T09:10:00.000Z')")?
+        assert (try current_attributions()) is .Err(.Decode)
+        sql.exec_script("INSERT INTO events VALUES (2, 'git:b', 'yesterday', 'git', NULL, 'commit', '', NULL)")?
+        assert (try all_events()) is .Err(.Decode)
+    }
+}

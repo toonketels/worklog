@@ -1,0 +1,133 @@
+namespace worklog.store
+
+test "a new database gets the schema at version 3" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        assert sql.sqlite.Sqlite.pragma_i64("user_version")? == 3
+        let names = sql.column<str>(
+            sql"SELECT name FROM sqlite_master WHERE type IN ('table', 'view') ORDER BY name",
+        )?
+        assert names == [
+            "auto_attributions", "current_attributions", "decisions", "events", "intervals", "labels", "tickets",
+        ]
+    }
+}
+
+test "the stored schema is the text of the migrations" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let expected: Vec<str> = []
+        for migration in MIGRATIONS {
+            for statement in statements(migration.script) {
+                if !statement.starts_with("CREATE") { continue }
+                // SQLite adds the columns of migration 2 to the text of the table from migration 1.
+                expected.push(if statement.starts_with("CREATE TABLE intervals") {
+                    statement.replace("\n)", "\n, event_id INTEGER, anchor_event_id INTEGER)")
+                } else {
+                    statement.clone()
+                })
+            }
+        }
+        assert expected.len() == 11
+        assert sql.column<str>(sql"SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY rowid")? == expected
+    }
+}
+
+test "migrating twice changes nothing" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        sql.exec_script("INSERT INTO labels VALUES ('PROJ-1', 'shape', 'round')")?
+        migrate()?
+        assert sql.sqlite.Sqlite.pragma_i64("user_version")? == 3
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM labels", [])? == 1
+    }
+}
+
+test "a database at an older version keeps its rows" {
+    provide { sql.sqlite.Memory } {
+        sql.exec_script(MIGRATIONS[0].script)?
+        sql.exec_script("PRAGMA user_version = 1")?
+        sql.exec_script("INSERT INTO intervals VALUES ('2026-05-04', '2026-05-04#1', 's', 'e', 60, NULL, 'unresolved', NULL, NULL)")?
+        migrate()?
+        assert sql.sqlite.Sqlite.pragma_i64("user_version")? == 3
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM intervals WHERE event_id IS NULL", [])? == 1
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM labels", [])? == 0
+    }
+}
+
+test "a database from a newer worklog is refused" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script("PRAGMA user_version = 4")?
+        assert (try migrate()) is .Err(.Newer(4))
+    }
+}
+
+test "a failed migration leaves schema and version as they were" {
+    provide { sql.sqlite.Memory } {
+        let broken = [
+            Migration { version: 1, script: "CREATE TABLE first (id INTEGER);" },
+            Migration { version: 2, script: "CREATE TABLE events (id INTEGER PRIMARY KEY); NOT VALID SQL HERE" },
+        ]
+        assert (try migrate_to(broken)) is .Err(.Db(.Syntax { .. }))
+        assert sql.sqlite.Sqlite.pragma_i64("user_version")? == 1
+        assert sql.column<str>(sql"SELECT name FROM sqlite_master")? == ["first"]
+    }
+}
+
+test "migrating works after a failed first migration" {
+    provide { sql.sqlite.Memory } {
+        let broken = [
+            Migration { version: 1, script: "CREATE TABLE events (id INTEGER PRIMARY KEY); NOT VALID SQL HERE" },
+        ]
+        assert (try migrate_to(broken)).is_err()
+        assert sql.sqlite.Sqlite.pragma_i64("user_version")? == 0
+        migrate()?
+        assert sql.sqlite.Sqlite.pragma_i64("user_version")? == 3
+    }
+}
+
+test "the version rolls back with the transaction that set it" {
+    provide { sql.sqlite.Memory } {
+        let failed = try sql.tx_write { mut tx =>
+            set_version(tx, 7)?
+            tx.exec(sql"NOT VALID SQL HERE")?
+        }
+        assert failed.is_err()
+        assert sql.sqlite.Sqlite.pragma_i64("user_version")? == 0
+    }
+}
+
+test "a row for an event that does not exist is refused" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let orphan = try sql.exec(
+            "INSERT INTO auto_attributions VALUES (999, 'PROJ-1', 'commit-prefix', 'high', '2026-05-04T09:10:00.000Z')",
+            [],
+        )
+        assert orphan is .Err(.ForeignKeyViolation)
+    }
+}
+
+test "migrating while another connection writes is refused as busy" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("worklog-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("worklog.db")?
+        provide { sql.sqlite.Open(path, .{}) } {
+            sql.exec_script("CREATE TABLE held (n INTEGER)")?
+            sql.tx_write { mut tx =>
+                tx.exec(sql"INSERT INTO held VALUES (1)")?
+                assert migrate_at(path)? is .Err(.Busy)
+            }?
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM held", [])? == 1
+            migrate()?
+        }
+    }
+}
+
+/// The outcome of migrating the file at `path` over a connection of its own.
+priv fn migrate_at(path: str) -> Result<(), Error> needs { std.sys.Fs } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, busy_ms: 50) } {
+        try migrate()
+    }
+}

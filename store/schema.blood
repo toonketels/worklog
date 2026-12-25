@@ -1,0 +1,146 @@
+namespace worklog.store
+
+/// Why the database can't be used.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    /// A newer worklog, with schema version `found`, has used it.
+    Newer { found: i64 }
+    /// Another program is writing to it.
+    Busy
+    Db(sql.Error)
+}
+
+/// One step of the schema. SQLite's `user_version` holds the version of the last step that ran.
+priv struct Migration {
+    version: i64
+    /// Statements that each end in a `;`, and have none anywhere else.
+    script: str
+}
+
+// Existing databases were made by these texts, so they never change. A new version adds a migration.
+priv const MIGRATIONS: [Migration; 3] = [
+    Migration { version: 1, script: INIT },
+    Migration { version: 2, script: INTERVAL_EVENTS },
+    Migration { version: 3, script: LABELS },
+]
+
+// The view is for people who open the file with `sqlite3`. `current_attributions` in repo.blood has its own query.
+priv const INIT: str = """
+CREATE TABLE events (
+  id          INTEGER PRIMARY KEY,
+  natural_key TEXT NOT NULL UNIQUE,
+  ts          TEXT NOT NULL,
+  source      TEXT NOT NULL,
+  repo        TEXT,
+  kind        TEXT NOT NULL,
+  detail      TEXT NOT NULL,
+  context     TEXT
+);
+CREATE INDEX idx_events_ts ON events(ts);
+CREATE INDEX idx_events_repo ON events(repo);
+CREATE TABLE auto_attributions (
+  event_id      INTEGER PRIMARY KEY REFERENCES events(id),
+  ticket        TEXT NOT NULL,
+  reason        TEXT NOT NULL,
+  confidence    TEXT NOT NULL,
+  attributed_at TEXT NOT NULL
+);
+CREATE TABLE decisions (
+  id         INTEGER PRIMARY KEY,
+  event_id   INTEGER NOT NULL REFERENCES events(id),
+  action     TEXT NOT NULL,
+  ticket     TEXT,
+  reason     TEXT NOT NULL,
+  decided_at TEXT NOT NULL
+);
+CREATE INDEX idx_decisions_event ON decisions(event_id, id);
+CREATE TABLE tickets (
+  key        TEXT PRIMARY KEY,
+  summary    TEXT,
+  type       TEXT,
+  parent_key TEXT,
+  status     TEXT,
+  synced_at  TEXT
+);
+CREATE TABLE intervals (
+  day        TEXT NOT NULL,
+  block_id   TEXT NOT NULL,
+  start      TEXT NOT NULL,
+  "end"      TEXT NOT NULL,
+  seconds    INTEGER NOT NULL,
+  ticket     TEXT,
+  status     TEXT NOT NULL,
+  method     TEXT,
+  confidence TEXT
+);
+CREATE INDEX idx_intervals_day ON intervals(day);
+CREATE VIEW current_attributions AS
+WITH latest AS (
+  SELECT * FROM decisions d
+  WHERE id = (SELECT MAX(id) FROM decisions WHERE event_id = d.event_id)
+)
+SELECT e.id AS event_id,
+       CASE WHEN l.action = 'assign' THEN l.ticket     ELSE a.ticket        END AS ticket,
+       CASE WHEN l.action = 'assign' THEN l.reason     ELSE a.reason        END AS reason,
+       CASE WHEN l.action = 'assign' THEN 'manual'     ELSE 'auto'          END AS method,
+       CASE WHEN l.action = 'assign' THEN 'high'       ELSE a.confidence    END AS confidence,
+       CASE WHEN l.action = 'assign' THEN l.decided_at ELSE a.attributed_at END AS decided_at
+FROM events e
+LEFT JOIN latest l            ON l.event_id = e.id
+LEFT JOIN auto_attributions a ON a.event_id = e.id
+WHERE l.action = 'assign'
+   OR (a.event_id IS NOT NULL AND (l.action IS NULL OR l.action = 'clear'))
+"""
+
+priv const INTERVAL_EVENTS: str = """
+ALTER TABLE intervals ADD COLUMN event_id INTEGER;
+ALTER TABLE intervals ADD COLUMN anchor_event_id INTEGER;
+"""
+
+priv const LABELS: str = """
+CREATE TABLE labels (
+  ticket TEXT NOT NULL,
+  key    TEXT NOT NULL,
+  value  TEXT NOT NULL,
+  PRIMARY KEY (ticket, key)
+);
+"""
+
+/// Brings the database to the newest schema. A step that fails leaves the database as it was before that step.
+pub fn migrate() needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
+    migrate_to(MIGRATIONS)?
+}
+
+priv fn migrate_to(migrations: [Migration]) needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
+    let found = sql.sqlite.Sqlite.pragma_i64("user_version") catch { e => fail Error.of(e) }
+    if found > migrations[migrations.len() - 1].version { fail .Newer(found) }
+    for migration in migrations {
+        if migration.version > found { run(migration) catch { e => fail Error.of(e) } }
+    }
+}
+
+priv fn run(migration: Migration) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        // Another worklog may have run this migration while this one waited for the write lock.
+        if tx.scalar<i64>(sql"PRAGMA user_version")? < migration.version {
+            for statement in statements(migration.script) {
+                let _ = tx.exec(sql.unsafe_raw(statement))?
+            }
+            set_version(tx, migration.version)?
+        }
+    }?
+}
+
+/// The version is in the file's header, so it changes and rolls back with the transaction.
+priv fn set_version(tx: sql.Tx, version: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql.unsafe_raw("PRAGMA user_version = $version"))?
+}
+
+priv fn statements(script: str) -> Vec<str> {
+    [part.trim() for part in script.split(";") if !part.trim().is_empty()]
+}
+
+/// Only `Busy` is something the user can act on, by trying again.
+priv fn Error.of(e: sql.Error) -> Error {
+    if e is .Busy { .Busy } else { .Db(e) }
+}

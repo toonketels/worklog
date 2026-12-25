@@ -1,0 +1,419 @@
+namespace worklog.store
+
+/// A value and its text in the database.
+priv struct Spelling<T> {
+    value: T
+    text: str
+}
+
+/// The column `intervals.status`.
+@derive(Copy, Eq)
+priv enum Status {
+    Ticket
+    NonFeature
+    Unresolved
+}
+
+/// The column `intervals.method`.
+@derive(Copy, Eq)
+priv enum Method {
+    Manual
+    Auto
+}
+
+priv const CONFIDENCES: [Spelling<worklog.core.Confidence>; 3] = [
+    Spelling { value: .High, text: "high" },
+    Spelling { value: .Med, text: "med" },
+    Spelling { value: .Low, text: "low" },
+]
+
+priv const STATUSES: [Spelling<Status>; 3] = [
+    Spelling { value: .Ticket, text: "ticket" },
+    Spelling { value: .NonFeature, text: "non-feature" },
+    Spelling { value: .Unresolved, text: "unresolved" },
+]
+
+priv const METHODS: [Spelling<Method>; 2] = [
+    Spelling { value: .Manual, text: "manual" },
+    Spelling { value: .Auto, text: "auto" },
+]
+
+priv fn text_of<T: std.Eq>(spellings: [Spelling<T>], value: T) -> sql.Val fails { sql.Error } {
+    for s in spellings {
+        if s.value == value { return sql.text(s.text) }
+    }
+    fail .Internal
+}
+
+priv fn value_of<T: std.Eq + std.Copy>(spellings: [Spelling<T>], v: sql.Val) -> T fails { sql.Error } {
+    for s in spellings {
+        if v.as_str() is .Some(text) && text == s.text { return s.value }
+    }
+    fail .Decode
+}
+
+impl sql.ToVal for worklog.core.Confidence {
+    fn to_val(v: worklog.core.Confidence) -> sql.Val fails { sql.Error } { text_of(CONFIDENCES, v)? }
+}
+
+impl sql.FromVal for worklog.core.Confidence {
+    fn from_val(v: sql.Val) -> worklog.core.Confidence fails { sql.Error } { value_of(CONFIDENCES, v)? }
+}
+
+impl sql.ToVal for Status {
+    fn to_val(v: Status) -> sql.Val fails { sql.Error } { text_of(STATUSES, v)? }
+}
+
+impl sql.FromVal for Status {
+    fn from_val(v: sql.Val) -> Status fails { sql.Error } { value_of(STATUSES, v)? }
+}
+
+impl sql.ToVal for Method {
+    fn to_val(v: Method) -> sql.Val fails { sql.Error } { text_of(METHODS, v)? }
+}
+
+impl sql.FromVal for Method {
+    fn from_val(v: sql.Val) -> Method fails { sql.Error } { value_of(METHODS, v)? }
+}
+
+impl sql.ToVal for worklog.core.Day {
+    fn to_val(v: worklog.core.Day) -> sql.Val fails { sql.Error } { sql.text(v.to_str()) }
+}
+
+impl sql.FromVal for worklog.core.Day {
+    fn from_val(v: sql.Val) -> worklog.core.Day fails { sql.Error } {
+        let .Some(text) = v.as_str() else { fail .Decode }
+        worklog.core.Day.parse(text) catch { std.Malformed { .. } => fail .Decode }
+    }
+}
+
+/// An instant is written by `format_ts`. Neither its type nor `sql.FromVal` is ours, so rows hold the text.
+priv fn read_ts(text: str) -> std.time.Timestamp fails { sql.Error } {
+    worklog.core.parse_ts(text) catch { std.Malformed { .. } => fail .Decode }
+}
+
+/// Stores what `source` reported. The event keeps its id and key when it is already there.
+pub fn save_event(
+    tx: sql.Tx,
+    source: str,
+    e: worklog.core.RawEvent,
+    how: worklog.core.OnConflict,
+    m: worklog.core.TicketMatcher,
+) needs { sql.Db } fails { sql.Error } {
+    let key = "$source:${e.external_id}"
+    let context: Option<str> = if e.context.is_empty() { .None } else { .Some(worklog.core.encode_context(e.context)) }
+    let on_conflict = match how {
+        .Keep | .UpgradeRepo => sql"DO NOTHING",
+        .RefreshDetail => sql"DO UPDATE SET context = excluded.context, detail = excluded.detail",
+    }
+    let changed = tx.exec(sql"""
+        INSERT INTO events (natural_key, ts, source, repo, kind, detail, context)
+        VALUES ($key, ${worklog.core.format_ts(e.at)}, $source, ${e.repo}, ${e.kind}, ${e.detail}, $context)
+        ON CONFLICT(natural_key) $on_conflict
+        """)?
+    if how is .UpgradeRepo && changed == 0 && e.repo is .Some(repo) { upgrade_repo(tx, key, repo, m)? }
+}
+
+priv fn upgrade_repo(
+    tx: sql.Tx,
+    key: str,
+    repo: str,
+    m: worklog.core.TicketMatcher,
+) needs { sql.Db } fails { sql.Error } {
+    if m.find_first(repo).is_none() { return }
+    let stored = tx.scalar_opt<str>(sql"SELECT repo FROM events WHERE natural_key = $key")? ?? ""
+    if m.find_first(stored).is_some() { return }
+    let _ = tx.exec(sql"UPDATE events SET repo = $repo WHERE natural_key = $key")?
+}
+
+@derive(sql.Row)
+priv struct EventRow {
+    id: i64
+    natural_key: str
+    ts: str
+    source: str
+    repo: Option<str>
+    kind: str
+    detail: str
+    context: Option<str>
+}
+
+/// Every event, ordered by time, source and key.
+pub fn all_events() -> Vec<worklog.core.Event> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT id, natural_key, ts, source, repo, kind, detail, context FROM events ORDER BY ts, source, natural_key
+        """.query_as<EventRow>()?
+    let events: Vec<worklog.core.Event> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        events.push(worklog.core.Event {
+            id: row.id
+            natural_key: row.natural_key
+            at: read_ts(row.ts)?
+            source: row.source
+            repo: row.repo
+            kind: row.kind
+            detail: row.detail
+            context: worklog.core.decode_context(row.context ?? "")
+        })
+    }
+    events
+}
+
+@derive(sql.Row)
+priv struct AttributionRow {
+    event_id: i64
+    ticket: Option<str>
+    reason: str
+    method: Method
+    confidence: worklog.core.Confidence
+}
+
+/// What each event was for, by event id: its last decision, else its automatic row. Events with neither are left out.
+pub fn current_attributions() -> Map<i64, worklog.core.Attribution> needs { sql.Db } fails { sql.Error } {
+    // The same rows as the view of that name, which Blood's SQLite can't query.
+    let rows = sql"""
+        SELECT e.id AS event_id,
+               CASE WHEN l.action='assign' THEN l.ticket ELSE a.ticket END AS ticket,
+               CASE WHEN l.action='assign' THEN l.reason ELSE a.reason END AS reason,
+               CASE WHEN l.action='assign' THEN 'manual' ELSE 'auto' END AS method,
+               CASE WHEN l.action='assign' THEN 'high' ELSE a.confidence END AS confidence
+        FROM events e
+        LEFT JOIN (SELECT d.* FROM decisions d
+                   JOIN (SELECT event_id, MAX(id) AS mid FROM decisions GROUP BY event_id) m
+                     ON m.mid = d.id) l ON l.event_id = e.id
+        LEFT JOIN auto_attributions a ON a.event_id = e.id
+        WHERE l.action='assign'
+           OR (a.event_id IS NOT NULL AND (l.action IS NULL OR l.action='clear'))
+        """.query_as<AttributionRow>()?
+    let current: Map<i64, worklog.core.Attribution> = Map.new()
+    for row in move rows {
+        current.insert(row.event_id, worklog.core.Attribution {
+            event_id: row.event_id
+            work: work_of(row.ticket)
+            reason: row.reason
+            basis: basis_of(row.method, row.confidence)
+        })
+    }
+    current
+}
+
+priv fn work_of(ticket: Option<str>) -> worklog.core.Work {
+    match ticket {
+        .Some(key) => .Ticket(key.clone()),
+        .None => .Other,
+    }
+}
+
+priv fn ticket_of(work: worklog.core.Work) -> Option<str> {
+    match work {
+        .Ticket(key) => .Some(key.clone()),
+        .Other => .None,
+    }
+}
+
+priv fn basis_of(method: Method, confidence: worklog.core.Confidence) -> worklog.core.Basis {
+    match method {
+        .Manual => .Manual,
+        .Auto => .Auto(confidence),
+    }
+}
+
+/// Stores the automatic decision about an event, in place of an earlier one.
+pub fn save_auto(tx: sql.Tx, row: worklog.core.AutoRow, at: std.time.Timestamp) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO auto_attributions (event_id, ticket, reason, confidence, attributed_at)
+        VALUES (${row.event_id}, ${row.ticket}, ${row.reason}, ${sql.bind(row.confidence)}, ${worklog.core.format_ts(at)})
+        ON CONFLICT(event_id) DO UPDATE SET ticket = excluded.ticket, reason = excluded.reason,
+          confidence = excluded.confidence, attributed_at = excluded.attributed_at
+        """)?
+}
+
+/// Removes every automatic decision.
+pub fn delete_auto(tx: sql.Tx) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM auto_attributions")?
+}
+
+/// Adds a person's decision about an event. The last one counts, and the earlier ones stay as a record.
+pub fn append_decision(
+    tx: sql.Tx,
+    event_id: i64,
+    work: worklog.core.Work,
+    reason: str,
+    at: std.time.Timestamp,
+) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO decisions (event_id, action, ticket, reason, decided_at)
+        VALUES ($event_id, 'assign', ${ticket_of(work)}, $reason, ${worklog.core.format_ts(at)})
+        """)?
+}
+
+/// The columns that hold a `Verdict`.
+@derive(Eq)
+priv struct VerdictColumns {
+    ticket: Option<str> = .None
+    status: Status
+    method: Option<Method> = .None
+    confidence: Option<worklog.core.Confidence> = .None
+    anchor: Option<i64> = .None
+}
+
+priv fn columns_of(verdict: worklog.core.Verdict) -> VerdictColumns {
+    match verdict {
+        .Unresolved => VerdictColumns { status: .Unresolved },
+        .Resolved { work, basis, anchor } => VerdictColumns {
+            ticket: ticket_of(work)
+            status: if work is .Other { .NonFeature } else { .Ticket }
+            method: .Some(if basis is .Manual { .Manual } else { .Auto })
+            confidence: .Some(basis.confidence())
+            anchor: .Some(anchor)
+        },
+    }
+}
+
+/// The verdict that is written as exactly these columns.
+priv fn verdict_of(columns: VerdictColumns) -> worklog.core.Verdict fails { sql.Error } {
+    let verdict: worklog.core.Verdict = if columns.method is .Some(method) && columns.confidence is .Some(confidence) && columns.anchor is .Some(anchor) {
+        .Resolved { work: work_of(columns.ticket), basis: basis_of(method, confidence), anchor }
+    } else {
+        .Unresolved
+    }
+    if columns_of(verdict) != columns { fail .Decode }
+    verdict
+}
+
+/// Stores `rows` in place of all intervals.
+pub fn replace_intervals(tx: sql.Tx, rows: Vec<worklog.core.Interval>) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM intervals")?
+    for row in rows {
+        let verdict = columns_of(row.verdict)
+        let _ = tx.exec(sql"""
+            INSERT INTO intervals
+              (day, block_id, start, "end", seconds, ticket, status, method, confidence, event_id, anchor_event_id)
+            VALUES (${sql.bind(row.day)}, ${row.block_id}, ${worklog.core.format_ts(row.start)},
+              ${worklog.core.format_ts(row.end)}, ${row.seconds}, ${verdict.ticket}, ${sql.bind(verdict.status)},
+              ${verdict.method}, ${verdict.confidence}, ${row.event_id}, ${verdict.anchor})
+            """)?
+    }
+}
+
+@derive(sql.Row)
+priv struct IntervalRow {
+    day: worklog.core.Day
+    block_id: str
+    start: str
+    end: str
+    seconds: i64
+    ticket: Option<str>
+    status: Status
+    method: Option<Method>
+    confidence: Option<worklog.core.Confidence>
+    event_id: i64
+    anchor_event_id: Option<i64>
+}
+
+/// The intervals from `from` to `to`, both included, ordered by day, block and start.
+pub fn intervals_between(
+    from: worklog.core.Day,
+    to: worklog.core.Day,
+) -> Vec<worklog.core.Interval> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"""
+        SELECT day, block_id, start, "end", seconds, ticket, status, method, confidence, event_id, anchor_event_id
+        FROM intervals WHERE day >= ${sql.bind(from)} AND day <= ${sql.bind(to)} ORDER BY day, block_id, start
+        """.query_as<IntervalRow>()?
+    let intervals: Vec<worklog.core.Interval> = Vec.with_capacity(rows.len())
+    for row in move rows {
+        intervals.push(worklog.core.Interval {
+            day: row.day
+            block_id: row.block_id
+            start: read_ts(row.start)?
+            end: read_ts(row.end)?
+            seconds: row.seconds
+            verdict: verdict_of(VerdictColumns {
+                ticket: row.ticket
+                status: row.status
+                method: row.method
+                confidence: row.confidence
+                anchor: row.anchor_event_id
+            })?
+            event_id: row.event_id
+        })
+    }
+    intervals
+}
+
+/// Stores what the tracker said about a ticket, in place of what it said before.
+pub fn save_ticket(tx: sql.Tx, t: worklog.core.Ticket) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO tickets (key, summary, type, parent_key, status, synced_at)
+        VALUES (${t.key}, ${t.summary}, ${t.kind}, ${t.parent_key}, ${t.status}, ${t.synced_at})
+        ON CONFLICT(key) DO UPDATE SET summary = excluded.summary, type = excluded.type,
+          parent_key = excluded.parent_key, status = excluded.status, synced_at = excluded.synced_at
+        """)?
+}
+
+@derive(sql.Row)
+priv struct TicketRow {
+    key: str
+    summary: Option<str>
+    @sql.Row(column: "type")
+    kind: Option<str>
+    parent_key: Option<str>
+    status: Option<str>
+    synced_at: str
+}
+
+/// Every ticket the tracker was asked about, by key.
+pub fn all_tickets() -> Map<str, worklog.core.Ticket> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT key, summary, type, parent_key, status, synced_at FROM tickets".query_as<TicketRow>()?
+    let tickets: Map<str, worklog.core.Ticket> = Map.new()
+    for row in move rows {
+        tickets.insert(row.key.clone(), worklog.core.Ticket {
+            key: row.key
+            summary: row.summary
+            kind: row.kind
+            parent_key: row.parent_key
+            status: row.status
+            synced_at: row.synced_at
+        })
+    }
+    tickets
+}
+
+/// Gives a ticket the label `key=value`, in place of another value for `key`.
+pub fn set_label(tx: sql.Tx, ticket: str, key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"""
+        INSERT INTO labels (ticket, key, value) VALUES ($ticket, $key, $value)
+        ON CONFLICT(ticket, key) DO UPDATE SET value = excluded.value
+        """)?
+}
+
+/// Removes the label `key` of a ticket. With a `value`, only when the label has that value.
+pub fn remove_label(tx: sql.Tx, ticket: str, key: str, value: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(match value {
+        .Some(v) => sql"DELETE FROM labels WHERE ticket = $ticket AND key = $key AND value = $v",
+        .None => sql"DELETE FROM labels WHERE ticket = $ticket AND key = $key",
+    })?
+}
+
+@derive(sql.Row)
+priv struct LabelRow {
+    ticket: str
+    key: str
+    value: str
+}
+
+/// The labels of each ticket that has any, by ticket and then by label key.
+pub fn all_labels() -> Map<str, Map<str, str>> needs { sql.Db } fails { sql.Error } {
+    let labels: Map<str, Map<str, str>> = Map.new()
+    let rows = sql"SELECT ticket, key, value FROM labels ORDER BY ticket, key".query_as<LabelRow>()?
+    for row in rows {
+        let at = labels.ensure_default(row.ticket.clone())
+        labels.with_value_mut(at) { own => own.insert(row.key.clone(), row.value.clone()) }
+    }
+    labels
+}
+
+/// Every label key in use once, sorted.
+pub fn label_keys() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql.column<str>(sql"SELECT DISTINCT key FROM labels ORDER BY key")?
+}

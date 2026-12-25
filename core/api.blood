@@ -102,3 +102,75 @@ pub struct Attribution {
     pub reason: str
     pub basis: Basis
 }
+
+/// What to do when a source reports an event that is already stored.
+@derive(Copy, Eq, Show)
+pub enum OnConflict {
+    /// Leave the stored event as it is.
+    Keep
+    /// Replace the repo when the reported one contains a ticket and the stored one doesn't.
+    UpgradeRepo
+    /// Replace the detail and the context.
+    RefreshDetail
+}
+
+/// The automatic rules that apply to a source's events.
+@derive(Copy, Eq, Show)
+pub struct Rules {
+    /// The detail starts with a ticket.
+    pub commit_prefix: bool = false
+    /// The branch or the repo contains a ticket.
+    pub branch_or_repo: bool = false
+    /// The text mentions exactly one ticket.
+    pub single_mention: bool = false
+    /// The other events in the same repo on the same day are for one ticket.
+    pub repo_day: bool = false
+}
+
+/// The outcome for an interval.
+@derive(Eq, Show)
+pub enum Verdict {
+    Unresolved
+    /// `anchor` is the id of the event the decision comes from.
+    Resolved {
+        work: Work
+        basis: Basis
+        anchor: i64
+    }
+}
+
+/// A stretch of time that ends at an event and counts as work on it. It lies within one local day.
+@derive(Eq, Show)
+pub struct Interval {
+    pub day: Day
+    /// The day the block starts on and its number on that day, `2026-05-04#1`.
+    pub block_id: str
+    pub start: std.time.Timestamp
+    pub end: std.time.Timestamp
+    pub seconds: i64
+    pub verdict: Verdict
+    pub event_id: i64
+}
+
+/// What the tracker knows about a ticket.
+@derive(Eq, Show)
+pub struct Ticket {
+    pub key: str
+    pub summary: Option<str>
+    /// The tracker's name for the type of ticket, such as `Story`.
+    pub kind: Option<str>
+    pub parent_key: Option<str>
+    pub status: Option<str>
+    /// When the tracker was asked, as `format_ts` writes it.
+    pub synced_at: str
+}
+
+/// What a rule decided about an event.
+@derive(Eq, Show)
+pub struct AutoRow {
+    pub event_id: i64
+    pub ticket: str
+    /// Why, in words for the user.
+    pub reason: str
+    pub confidence: Confidence
+}
