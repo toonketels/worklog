@@ -1,0 +1,111 @@
+namespace worklog.core
+
+/// The rows for what each event says by itself, in the order of `events`. `rules` is keyed by source
+/// name; a source that is missing has no rules.
+pub fn direct_rows(
+    events: Vec<Event>,
+    current: Map<i64, Attribution>,
+    scope: Scope,
+    rules: Map<str, Rules>,
+    m: TicketMatcher,
+) -> Vec<AutoRow> {
+    let rows: Vec<AutoRow> = []
+    for event in events {
+        if scope == .NewOnly && current.contains(event.id) { continue }
+        let .Some(applies) = rules.lookup(event.source) else { continue }
+        if direct_row(event, applies, m) is .Some(row) { rows.push(row.clone()) }
+    }
+    rows
+}
+
+/// A `Low` row for each undecided event whose repo has decisions for exactly one ticket on its local
+/// day, in the order of `events`. Call it with the rows of `direct_rows` already in `current`.
+pub fn repo_day_rows(
+    events: Vec<Event>,
+    current: Map<i64, Attribution>,
+    rules: Map<str, Rules>,
+    z: Zone,
+) -> Vec<AutoRow> {
+    let tickets = tickets_per_repo_day(events, current, z)
+    let rows: Vec<AutoRow> = []
+    for event in events {
+        if current.contains(event.id) { continue }
+        let .Some(applies) = rules.lookup(event.source) else { continue }
+        if !applies.repo_day { continue }
+        let .Some(repo) = event.repo else { continue }
+        let .Some(found) = tickets.get_view((repo.clone(), z.day_of(event.at))) else { continue }
+        if found.len() == 1 {
+            rows.push(AutoRow {
+                event_id: event.id,
+                ticket: found[0].clone(),
+                reason: "repo-day",
+                confidence: .Low,
+            })
+        }
+    }
+    rows
+}
+
+/// The first rule that applies, from the most telling to the least.
+priv fn direct_row(e: Event, rules: Rules, m: TicketMatcher) -> Option<AutoRow> {
+    if rules.commit_prefix && e.kind == "commit" {
+        if m.commit_prefix(e.detail) is .Some(ticket) {
+            return .Some(sure_row(e.id, ticket.clone(), "commit-prefix"))
+        }
+    }
+    if rules.branch_or_repo {
+        if e.context.get_view("branch") is .Some(branch) {
+            if m.find_first(branch) is .Some(ticket) {
+                return .Some(sure_row(e.id, ticket.clone(), "branch:$branch"))
+            }
+        }
+        if e.repo is .Some(repo) {
+            if m.find_first(repo) is .Some(ticket) {
+                return .Some(sure_row(e.id, ticket.clone(), "repo:$repo"))
+            }
+        }
+    }
+    if rules.single_mention {
+        if only_mention(e) is .Some(ticket) {
+            return .Some(AutoRow { event_id: e.id, ticket: ticket.clone(), reason: "mentions", confidence: .Med })
+        }
+    }
+    .None
+}
+
+priv fn sure_row(event_id: i64, move ticket: str, move reason: str) -> AutoRow {
+    AutoRow { event_id, ticket, reason, confidence: .High }
+}
+
+/// The ticket in the event's mentions, when there is exactly one. The source wrote them as keys.
+priv fn only_mention(e: Event) -> Option<str> {
+    let .Some(mentions) = e.context.lookup("mentions") else { return .None }
+    let distinct: Vec<str> = []
+    for part in mentions.split(",") {
+        if !part.is_empty() && !distinct.contains(part) { distinct.push(part.clone()) }
+    }
+    if distinct.len() != 1 { return .None }
+    .Some(distinct[0].clone())
+}
+
+/// The distinct tickets that decisions name, for each repo and local day. `Low` rows are left out so
+/// that a guess never leads to another guess.
+priv fn tickets_per_repo_day(events: Vec<Event>, current: Map<i64, Attribution>, z: Zone)
+    -> Map<(str, Day), Vec<str>> {
+    let tickets: Map<(str, Day), Vec<str>> = Map.new()
+    for event in events {
+        let .Some(repo) = event.repo else { continue }
+        let .Some(decision) = current.get_view(event.id) else { continue }
+        if !decision.basis.is_deciding() { continue }
+        match decision.work {
+            .Ticket(ticket) => {
+                let at = (repo.clone(), z.day_of(event.at))
+                let found = tickets.lookup(at) ?? []
+                if !found.contains(ticket) { found.push(ticket.clone()) }
+                tickets.insert(move at, move found)
+            },
+            .Other => {},
+        }
+    }
+    tickets
+}

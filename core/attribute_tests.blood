@@ -1,0 +1,306 @@
+namespace worklog.core
+
+priv fn keys() -> TicketMatcher fails { TicketMatcher.Error } {
+    TicketMatcher.new(["PROJ", "OPS"])?
+}
+
+priv fn utc() -> Zone needs { std.sys.Fs } fails { time.TzError, std.sys.IoError } {
+    load("UTC")?
+}
+
+/// Rules as three sources would declare them. `calendar` declares none.
+priv fn source_rules() -> Map<str, Rules> {
+    let rules: Map<str, Rules> = Map.new()
+    rules.insert("git", Rules { commit_prefix: true, branch_or_repo: true, repo_day: true })
+    rules.insert("claude", Rules { branch_or_repo: true, single_mention: true, repo_day: true })
+    rules.insert("zsh", Rules {})
+    rules
+}
+
+priv fn noon() -> std.time.Timestamp fails { std.Malformed } {
+    std.time.parse_rfc3339("2026-07-01T10:00:00Z")?
+}
+
+priv fn event(id: i64, source: str, kind: str, detail: str) -> Event fails { std.Malformed } {
+    Event {
+        id,
+        natural_key: "$source:$id",
+        at: noon()?,
+        source: source.clone(),
+        repo: .Some("alpha"),
+        kind: kind.clone(),
+        detail: detail.clone(),
+        context: Map.new(),
+    }
+}
+
+priv fn commit(id: i64, detail: str) -> Event fails { std.Malformed } {
+    event(id, "git", "commit", detail)?
+}
+
+priv fn prompt(id: i64) -> Event fails { std.Malformed } {
+    event(id, "claude", "prompt", "hm")?
+}
+
+priv fn command(id: i64, detail: str) -> Event fails { std.Malformed } {
+    event(id, "zsh", "command", detail)?
+}
+
+priv fn Event.in_repo(move e: Event, repo: str) -> Event {
+    Event { repo: .Some(repo.clone()), ..e }
+}
+
+priv fn Event.with_context(move e: Event, name: str, value: str) -> Event {
+    let context = e.context.clone()
+    context.insert(name.clone(), value.clone())
+    Event { context, ..e }
+}
+
+priv fn Event.on(move e: Event, at: str) -> Event fails { std.Malformed } {
+    Event { at: std.time.parse_rfc3339(at)?, ..e }
+}
+
+priv fn row(event_id: i64, ticket: str, reason: str, confidence: Confidence) -> AutoRow {
+    AutoRow { event_id, ticket: ticket.clone(), reason: reason.clone(), confidence }
+}
+
+/// What the rules say about one event by itself.
+priv fn direct(move e: Event) -> Vec<AutoRow> fails { TicketMatcher.Error } {
+    direct_rows([e], Map.new(), .NewOnly, source_rules(), keys()?)
+}
+
+/// Stores a decision the way the store shows it: a person's decision lies above any rule's.
+priv fn decide(mut current: Map<i64, Attribution>, move a: Attribution) {
+    if current.get_view(a.event_id) is .Some(old) {
+        if old.basis == .Manual { return }
+    }
+    current.insert(a.event_id, move a)
+}
+
+priv fn store(mut current: Map<i64, Attribution>, rows: Vec<AutoRow>) {
+    for r in rows {
+        decide(mut current, Attribution {
+            event_id: r.event_id,
+            work: .Ticket(r.ticket.clone()),
+            reason: r.reason.clone(),
+            basis: .Auto(r.confidence),
+        })
+    }
+}
+
+priv fn manual(mut current: Map<i64, Attribution>, event_id: i64, move work: Work) {
+    current.insert(event_id, Attribution { event_id, work, reason: "told so", basis: .Manual })
+}
+
+/// Both passes, storing the first one's rows before the second, as a command does.
+priv fn run(events: Vec<Event>, mut current: Map<i64, Attribution>, scope: Scope, z: Zone)
+    fails { TicketMatcher.Error } {
+    store(mut current, direct_rows(events, current, scope, source_rules(), keys()?))
+    store(mut current, repo_day_rows(events, current, source_rules(), z))
+}
+
+priv fn ticket_of(current: Map<i64, Attribution>, id: i64) -> Option<str> {
+    let .Some(a) = current.get_view(id) else { return .None }
+    match a.work {
+        .Ticket(key) => .Some(key.clone()),
+        .Other => .None,
+    }
+}
+
+test "a commit subject that starts with a ticket is high" {
+    assert direct(commit(1, "PROJ-12: fix login")?)? == [row(1, "PROJ-12", "commit-prefix", .High)]
+    assert direct(commit(1, "OPS-4: rotate logs")?)? == [row(1, "OPS-4", "commit-prefix", .High)]
+    assert direct(commit(1, "fix PROJ-12 login")?)? == []
+}
+
+test "the prefix rule reads commits only" {
+    assert direct(event(1, "git", "merge", "PROJ-12: fix login")?)? == []
+}
+
+test "a branch beats the repo name, and the leftmost ticket wins" {
+    let e = commit(1, "no prefix")?.in_repo("my-app-proj_3").with_context("branch", "PROJ-1-and-PROJ-2-x")
+    assert direct(move e)? == [row(1, "PROJ-1", "branch:PROJ-1-and-PROJ-2-x", .High)]
+}
+
+test "a ticket in the repo name is high, also under a branch without one" {
+    let want = [row(1, "OPS-12", "repo:my-app-ops_12_login", .High)]
+    assert direct(commit(1, "no prefix")?.in_repo("my-app-ops_12_login"))? == want
+    assert direct(prompt(1)?.in_repo("my-app-ops_12_login").with_context("branch", "main"))? == want
+}
+
+test "exactly one distinct mention is medium" {
+    for mentions in ["OPS-41", "OPS-41,OPS-41", ",OPS-41,"] {
+        assert direct(prompt(1)?.with_context("mentions", mentions))? == [row(1, "OPS-41", "mentions", .Med)]
+    }
+    for mentions in ["PROJ-1,OPS-2", "", ","] {
+        assert direct(prompt(1)?.with_context("mentions", mentions))? == []
+    }
+}
+
+test "a source without the flags gets no direct row" {
+    assert direct(command(1, "git commit -m 'PROJ-1: x'")?)? == []
+    let e = command(1, "cd x")?.in_repo("my-app-proj_12").with_context("branch", "PROJ-9-x")
+    assert direct(e.with_context("mentions", "PROJ-9"))? == []
+    assert direct(commit(1, "hm")?.with_context("mentions", "PROJ-9"))? == []
+    assert direct(event(1, "claude", "commit", "PROJ-9: x")?)? == []
+}
+
+test "a source without rules gets no rows at all" {
+    provide { std.sys.SystemFs } {
+        let meeting = event(2, "calendar", "commit", "PROJ-1: planning")?
+            .in_repo("my-app-proj_1")
+            .with_context("branch", "PROJ-1")
+            .with_context("mentions", "PROJ-1")
+        assert direct(meeting.clone())? == []
+        let plain = event(3, "calendar", "meeting", "planning")?
+        let events: Vec<Event> = [commit(1, "PROJ-9: work")?, move plain]
+        let current: Map<i64, Attribution> = Map.new()
+        store(mut current, direct(commit(1, "PROJ-9: work")?)?)
+        assert repo_day_rows(events, current, source_rules(), utc()?) == []
+    }
+}
+
+test "new-only skips decided events and all handles every one" {
+    let events: Vec<Event> = [commit(1, "PROJ-1: x")?, commit(2, "PROJ-2: y")?, commit(3, "no rule matches")?]
+    let current: Map<i64, Attribution> = Map.new()
+    manual(mut current, 1, .Ticket("PROJ-9"))
+    store(mut current, [row(3, "PROJ-99", "commit-prefix", .High)])
+    let second = row(2, "PROJ-2", "commit-prefix", .High)
+    assert direct_rows(events, current, .NewOnly, source_rules(), keys()?) == [second.clone()]
+    assert direct_rows(events, current, .All, source_rules(), keys()?)
+        == [row(1, "PROJ-1", "commit-prefix", .High), move second]
+}
+
+test "rows follow the order of the events" {
+    provide { std.sys.SystemFs } {
+        let events: Vec<Event> = [commit(7, "PROJ-7: x")?, commit(2, "PROJ-2: y")?, commit(5, "PROJ-5: z")?]
+        let rows = direct_rows(events, Map.new(), .NewOnly, source_rules(), keys()?)
+        assert [r.event_id for r in rows] == [7, 2, 5]
+        let undecided: Vec<Event> = [commit(9, "a")?, commit(3, "b")?, commit(1, "PROJ-1: c")?]
+        let current: Map<i64, Attribution> = Map.new()
+        store(mut current, direct_rows(undecided, current, .NewOnly, source_rules(), keys()?))
+        let filled = repo_day_rows(undecided, current, source_rules(), utc()?)
+        assert [r.event_id for r in filled] == [9, 3]
+    }
+}
+
+test "one ticket in the repo that day is low for the rest" {
+    provide { std.sys.SystemFs } {
+        let current: Map<i64, Attribution> = Map.new()
+        run([commit(1, "PROJ-9: work")?, prompt(2)?], mut current, .NewOnly, utc()?)?
+        let want = Attribution { event_id: 2, work: .Ticket("PROJ-9"), reason: "repo-day", basis: .Auto(.Low) }
+        assert current.lookup(2) == .Some(move want)
+    }
+}
+
+test "each repo and day has its own ticket" {
+    provide { std.sys.SystemFs } {
+        let events: Vec<Event> = [
+            commit(1, "PROJ-61: work")?,
+            commit(2, "PROJ-62: work")?.on("2026-07-02T10:00:00Z")?,
+            commit(3, "OPS-7: work")?.in_repo("my-app"),
+            commit(4, "plain")?,
+            commit(5, "plain")?.on("2026-07-02T10:00:00Z")?,
+            commit(6, "plain")?.in_repo("my-app"),
+            commit(7, "plain")?.on("2026-07-03T10:00:00Z")?,
+        ]
+        let current: Map<i64, Attribution> = Map.new()
+        run(events, mut current, .NewOnly, utc()?)?
+        assert ticket_of(current, 4) == .Some("PROJ-61")
+        assert ticket_of(current, 5) == .Some("PROJ-62")
+        assert ticket_of(current, 6) == .Some("OPS-7")
+        assert !current.contains(7)
+    }
+}
+
+test "the day is the local one" {
+    let events: Vec<Event> = [
+        commit(1, "PROJ-9: work")?.on("2026-07-01T22:30:00Z")?,
+        commit(2, "late")?.on("2026-07-01T21:30:00Z")?,
+        commit(3, "morning")?.on("2026-07-02T10:00:00Z")?,
+    ]
+    let current: Map<i64, Attribution> = Map.new()
+    provide { std.sys.SystemFs } {
+        run(events, mut current, .NewOnly, load("Europe/Berlin")?)?
+    }
+    assert !current.contains(2)
+    assert ticket_of(current, 3) == .Some("PROJ-9")
+}
+
+test "events without a repo neither count nor get a row" {
+    provide { std.sys.SystemFs } {
+        let events: Vec<Event> = [
+            Event { repo: .None, ..commit(1, "PROJ-9: work")? },
+            commit(2, "PROJ-3: work")?,
+            Event { repo: .None, ..commit(3, "plain")? },
+            commit(4, "plain")?,
+        ]
+        let current: Map<i64, Attribution> = Map.new()
+        run(events, mut current, .NewOnly, utc()?)?
+        assert !current.contains(3)
+        assert ticket_of(current, 4) == .Some("PROJ-3")
+    }
+}
+
+test "two tickets leave the rest undecided" {
+    provide { std.sys.SystemFs } {
+        let events: Vec<Event> = [commit(1, "PROJ-1: x")?, commit(2, "OPS-2: y")?, commit(3, "plain")?]
+        let current: Map<i64, Attribution> = Map.new()
+        run(events, mut current, .NewOnly, utc()?)?
+        assert !current.contains(3)
+    }
+}
+
+test "a medium decision counts" {
+    provide { std.sys.SystemFs } {
+        let events: Vec<Event> = [prompt(1)?.with_context("mentions", "OPS-5"), commit(2, "plain")?]
+        let current: Map<i64, Attribution> = Map.new()
+        run(events, mut current, .NewOnly, utc()?)?
+        assert ticket_of(current, 2) == .Some("OPS-5")
+    }
+}
+
+test "a low decision does not spread" {
+    provide { std.sys.SystemFs } {
+        let events: Vec<Event> = [commit(1, "plain a")?, commit(2, "plain b")?]
+        let current: Map<i64, Attribution> = Map.new()
+        store(mut current, [row(1, "PROJ-5", "repo-day", .Low)])
+        run(events, mut current, .NewOnly, utc()?)?
+        assert !current.contains(2)
+    }
+}
+
+test "a person's decision counts instead of the rule's beneath it" {
+    provide { std.sys.SystemFs } {
+        let events: Vec<Event> = [commit(1, "PROJ-1: x")?, commit(2, "plain")?]
+        let current: Map<i64, Attribution> = Map.new()
+        run(events, mut current, .NewOnly, utc()?)?
+        assert ticket_of(current, 2) == .Some("PROJ-1")
+        manual(mut current, 1, .Ticket("PROJ-7"))
+        // A rebuild drops the rules' rows first. The one beneath the decision is already hidden.
+        current.remove(2)
+        run(events, mut current, .All, utc()?)?
+        assert ticket_of(current, 2) == .Some("PROJ-7")
+    }
+}
+
+test "time marked as no ticket neither counts nor blocks" {
+    provide { std.sys.SystemFs } {
+        let events: Vec<Event> = [commit(1, "PROJ-1: x")?, commit(2, "lunch")?, commit(3, "plain")?]
+        let current: Map<i64, Attribution> = Map.new()
+        manual(mut current, 2, .Other)
+        assert repo_day_rows(events, current, source_rules(), utc()?) == []
+        run(events, mut current, .NewOnly, utc()?)?
+        assert ticket_of(current, 3) == .Some("PROJ-1")
+        assert ticket_of(current, 2) is .None
+    }
+}
+
+test "a source without the repo-day flag is never filled in" {
+    provide { std.sys.SystemFs } {
+        let events: Vec<Event> = [commit(1, "PROJ-1: x")?, command(2, "make")?]
+        let current: Map<i64, Attribution> = Map.new()
+        run(events, mut current, .NewOnly, utc()?)?
+        assert !current.contains(2)
+    }
+}
