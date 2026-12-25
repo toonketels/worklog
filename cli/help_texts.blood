@@ -70,7 +70,7 @@ priv const DATABASE: str = "--db, else WORKLOG_DB, else `database` in the config
 
 priv const CONFIG_FILE: str = "--config, else $$XDG_CONFIG_HOME/worklog/config.toml, else ~/.config/worklog/config.toml"
 
-priv const TOKEN: str = "Only jira-sync needs an API token. Set the environment variable JIRA_API_TOKEN, or let token_command in the config name a program that prints the token. The variable goes first. worklog never stores the token, and refuses a config with a `token` setting."
+priv const TOKEN: str = "Only jira-sync needs an API token. Set the environment variable JIRA_API_TOKEN, or let token_command in the config name a program that prints the token. The variable goes first. The token must be allowed to read your own profile. worklog never stores the token, and refuses a config with a `token` setting."
 
 /// Every command, in the order of the overview.
 pub fn commands() -> Vec<CommandDoc> {

@@ -92,6 +92,21 @@ priv fn read_ts(text: str) -> std.time.Timestamp fails { sql.Error } {
     worklog.core.parse_ts(text) catch { std.Malformed { .. } => fail .Decode }
 }
 
+/// When an event was. `.None` for a time that `is_plausible` refuses, which events from before that rule can have.
+priv fn event_ts(text: str) -> Option<std.time.Timestamp> fails { sql.Error } {
+    let at = read_ts(text) catch { e => if is_other_year(text) { return .None } else { fail e } }
+    if worklog.core.is_plausible(at) { .Some(at) } else { .None }
+}
+
+/// Whether `text` starts with a year outside 1970 to 2199. Only for a time that doesn't fit in a `Timestamp`.
+priv fn is_other_year(text: str) -> bool {
+    // A `-` at the start is the sign of the year.
+    if text.is_empty() { return false }
+    let .Ok(end) = (try std.text.find_from(text, "-", 1)) else { return false }
+    let .Some(year) = (try std.num.parse_i64(text[0..end])).ok() else { return false }
+    year < 1970 || year > 2199
+}
+
 /// Stores what `source` reported, in that order. An event can be in `events` more than once: every worktree of
 /// a repository reports the same commits. Calls `on_done` with how many of `events` are done.
 pub fn save_events(
@@ -190,7 +205,8 @@ priv struct EventRow {
     context: Option<str>
 }
 
-/// Every event, ordered by time, source and key.
+/// Every event, ordered by time, source and key, except those outside the years 1970 to 2199: the hours can't be worked
+/// out with them.
 pub fn all_events() -> Vec<worklog.core.Event> needs { sql.Db } fails { sql.Error } {
     let rows = sql"""
         SELECT id, natural_key, ts, source, repo, kind, detail, context FROM events
@@ -201,10 +217,11 @@ pub fn all_events() -> Vec<worklog.core.Event> needs { sql.Db } fails { sql.Erro
     }
     let events: Vec<worklog.core.Event> = Vec.with_capacity(rows.len())
     for row in move rows {
+        let .Some(at) = event_ts(row.ts)? else { continue }
         events.push(worklog.core.Event {
             id: row.id
             natural_key: row.natural_key
-            at: read_ts(row.ts)?
+            at
             source: row.source
             repo: row.repo
             kind: row.kind

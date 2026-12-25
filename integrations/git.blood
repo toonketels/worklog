@@ -28,6 +28,7 @@ pub fn git_environment() -> Vec<str> needs { std.sys.Env } {
     let kept: Vec<str> = []
     for entry in std.sys.Env.vars_bytes() {
         let name = std.text.from_utf8_lossy(entry.key)
+        // Values that aren't UTF-8 are altered, because `Command.env` only takes text.
         if !REPOSITORY_VARIABLES.any({ v => v == name }) { kept.push("$name=${std.text.from_utf8_lossy(entry.value)}") }
     }
     kept

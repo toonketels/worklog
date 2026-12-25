@@ -176,7 +176,8 @@ test "a login that isn't accepted says what to check, and no secret" {
         let secret = "s3cret $ENCODED"
         let moved = reply_with(302, "Location", "https://other.example/x")?
         assert check_with([reply(401, secret)]) == ("Jira refused the login$what", 1)
-        assert check_with([reply(403, secret)]) == ("Jira refused the login$what", 1)
+        assert check_with([reply(403, secret)])
+            == ("Jira refused the login$what; the token must be allowed to read your own profile", 1)
         assert check_with([reply(404, secret)]) == ("Jira answered 404 for the login check$what", 1)
         assert check_with([reply(204, "")]) == ("Jira answered 204 for the login check$what", 1)
         assert check_with([moved]) == ("Jira answered 302 for the login check$what", 1)

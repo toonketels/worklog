@@ -131,16 +131,22 @@ priv const REFUSED: str = "Jira refused the login"
 /// Asks Jira whose login this is. The caller has checked `site`.
 priv fn ask_login(site: str, auth: std.Redacted<str>)
 needs { http.Client, std.sys.Clock } fails { worklog.core.Tracker.Error } {
+    let hint = ""
     let why = match (try get(site, auth, "myself", LOGIN_CHECK)) {
         .Ok(response) => match response.status {
             200 => return,
-            401 | 403 => REFUSED.clone(),
+            401 => REFUSED.clone(),
+            403 => {
+                // A token with limited rights can be good for tickets and still get this answer.
+                hint = "; the token must be allowed to read your own profile"
+                REFUSED.clone()
+            },
             status => "Jira answered $status for $LOGIN_CHECK",
         },
         .Err(e) => e.message.clone(),
     }
     // Any of the three can be wrong: another site can answer with anything.
-    fail worklog.core.Tracker.Error { message: "$why; check tracker.jira.site, tracker.jira.email and the token" }
+    fail worklog.core.Tracker.Error { message: "$why; check tracker.jira.site, tracker.jira.email and the token$hint" }
 }
 
 /// Asks for one ticket. The caller has checked `site` and `key`.

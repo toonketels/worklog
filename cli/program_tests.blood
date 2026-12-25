@@ -911,6 +911,24 @@ test "a database of another program stays as it was, with nothing beside it" {
     }
 }
 
+test "stored events from impossible years don't stop a command" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        commit_all([("2026-05-04T09:00:00Z", "PROJ-1: x"), ("2026-05-05T09:00:00Z", "PROJ-2: x"), ("2026-05-06T09:00:00Z", "PROJ-3: x")])?
+        assert go("attribute").code == 0
+        provide { sql.sqlite.Open(DB, .{}) } {
+            sql.exec_script("UPDATE events SET ts = '1677-09-21T00:12:43.146Z' WHERE id = 2; UPDATE events SET ts = '2262-04-11T23:47:16.854Z' WHERE id = 3")?
+        }
+        for line in ["compute", "report", "explain 2026-05-04", "resolve", "attribute", "attribute --all", "update"] {
+            let r = go(line)
+            assert r.code == 0 && r.err == ""
+        }
+        assert go("report --csv") == ok("day,ticket,status,hours\n2026-05-04,PROJ-1,ticket,0.3\n2026-05-04,,total,0.3\n")
+        provide { sql.sqlite.Open(DB, .{}) } { assert sql.scalar<i64>("SELECT COUNT(*) FROM events", [])? == 3 }
+    }
+}
+
 test "only a regular file can be the database" {
     provide {
         std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Stdio.Capture, std.os.Libc,

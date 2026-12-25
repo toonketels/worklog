@@ -690,13 +690,35 @@ test "a database filled earlier is read as it is" {
     }
 }
 
+test "events outside the years 1970 to 2199 are left out when they are read, and stay" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let times = [
+            "1969-12-31T23:59:59.999Z", "1970-01-01T00:00:00.000Z", "2199-12-31T23:59:59.999Z", "2200-01-01T00:00:00.000Z",
+            "1677-09-21T00:12:43.146Z", "2262-04-11T23:47:16.854Z",
+            // These don't fit in a `Timestamp`.
+            "0999-01-01T00:00:00.000Z", "2300-01-01T00:00:00.000Z", "9999-12-31T23:59:59.999Z", "-0001-01-01T00:00:00Z",
+            "+58376-01-01T00:00:00Z",
+        ]
+        for i in 0..times.len() {
+            sql.exec("INSERT INTO events VALUES (?, ?, ?, 'git', NULL, 'commit', '', NULL)", [
+                sql.int(i.to_i64()), sql.text("git:$i"), sql.text(times[i]),
+            ])?
+        }
+        assert [e.id for e in all_events()?] == [1, 2]
+        assert sql.scalar<i64>("SELECT COUNT(*) FROM events", [])? == times.len().to_i64()
+    }
+}
+
 test "text that is not a time or a known word is an error" {
     provide { sql.sqlite.Memory } {
         migrate()?
         sql.exec_script("INSERT INTO events VALUES (1, 'git:a', '2026-05-04T09:10:00.000Z', 'git', NULL, 'commit', '', NULL)")?
         sql.exec_script("INSERT INTO auto_attributions VALUES (1, 'PROJ-1', 'mentions', 'sure', '2026-05-04T09:10:00.000Z')")?
         assert (try current_attributions()) is .Err(.Decode)
-        sql.exec_script("INSERT INTO events VALUES (2, 'git:b', 'yesterday', 'git', NULL, 'commit', '', NULL)")?
-        assert (try all_events()) is .Err(.Decode)
+        for text in ["", "yesterday", "2026-05-04", "-", "x-1"] {
+            sql.exec("INSERT OR REPLACE INTO events VALUES (2, 'git:b', ?, 'git', NULL, 'commit', '', NULL)", [sql.text(text)])?
+            assert (try all_events()) is .Err(.Decode)
+        }
     }
 }

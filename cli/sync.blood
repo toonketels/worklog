@@ -22,14 +22,15 @@ pub fn sync_tickets(scope: worklog.core.Scope) -> Tally
 needs { sql.Db, worklog.core.Tracker, worklog.core.Progress, std.sys.Clock } fails { Fault } {
     let at = worklog.core.format_ts(std.sys.Clock.wall())
     let tally = Tally {}
-    let tickets = tickets_to_ask(scope) catch { e => fail .Store(worklog.store.Error.of(e)) }
+    let stored = worklog.store.all_tickets() catch { e => fail .Store(worklog.store.Error.of(e)) }
+    let tickets = tickets_to_ask(scope, stored) catch { e => fail .Store(worklog.store.Error.of(e)) }
     if !tickets.is_empty() {
         worklog.core.Tracker.check_login() catch { e => fail .Tracker { message: e.message.clone() } }
     }
-    let parents = ask_for(TICKETS, tickets, at, mut tally)?
+    let parents = ask_for(TICKETS, tickets, stored, at, mut tally)?
     let others = parents_to_ask(scope, parents, tickets) catch { e => fail .Store(worklog.store.Error.of(e)) }
     // One level is enough to get from a sub-task to its story.
-    let _ = ask_for(PARENTS, others, at, mut tally)?
+    let _ = ask_for(PARENTS, others, stored, at, mut tally)?
     tally
 }
 
@@ -45,8 +46,8 @@ pub fn unusable_keys() -> Vec<str> needs { sql.Db } fails { sql.Error } {
 }
 
 /// The tickets that events are for, sorted.
-priv fn tickets_to_ask(scope: worklog.core.Scope) -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    let stored = worklog.store.all_tickets()?
+priv fn tickets_to_ask(scope: worklog.core.Scope, stored: Map<str, worklog.core.Ticket>) -> Vec<str>
+needs { sql.Db } fails { sql.Error } {
     let tickets: Vec<str> = []
     worklog.store.current_attributions()?.for_each { _, a =>
         if a.work is .Ticket(key) { tickets.push(key.clone()) }
@@ -80,8 +81,9 @@ priv fn askable(move keys: Vec<str>) -> Vec<str> {
     keys
 }
 
-/// Looks up `keys` one by one and stores each before the next. Returns the parents they have.
-priv fn ask_for(name: str, keys: Vec<str>, at: str, mut tally: Tally) -> Vec<str>
+/// Looks up `keys` one by one and stores each before the next. Returns the parents they have. For a ticket that isn't
+/// found any more that is the one in `stored`, the tickets from before this run.
+priv fn ask_for(name: str, keys: Vec<str>, stored: Map<str, worklog.core.Ticket>, at: str, mut tally: Tally) -> Vec<str>
 needs { sql.Db, worklog.core.Tracker, worklog.core.Progress } fails { Fault } {
     defer worklog.core.Progress.finish(name)
     worklog.core.Progress.step(name, 0, keys.len())
@@ -104,6 +106,7 @@ needs { sql.Db, worklog.core.Tracker, worklog.core.Progress } fails { Fault } {
             .Missing => {
                 let is_missing = save_missing(keys[i], at) catch { e => fail .Store(worklog.store.Error.of(e)) }
                 if is_missing { tally.missing += 1 } else { tally.kept += 1 }
+                if stored.get_view(keys[i]) is .Some(t) && t.parent_key is .Some(parent) { parents.push(parent.clone()) }
             },
             .Failed { message } => fail .Tracker { message: message.clone() },
         }

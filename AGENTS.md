@@ -34,7 +34,7 @@ A source is read only when its table is in the config: [sources.git], [sources.c
 
 The starter config has `<your-..>` wherever it needs a value from you. A command that needs such a value stops and names the setting until you have filled it in.
 
-Only jira-sync needs an API token. Set the environment variable JIRA_API_TOKEN, or let token_command in the config name a program that prints the token. The variable goes first. worklog never stores the token, and refuses a config with a `token` setting.
+Only jira-sync needs an API token. Set the environment variable JIRA_API_TOKEN, or let token_command in the config name a program that prints the token. The variable goes first. The token must be allowed to read your own profile. worklog never stores the token, and refuses a config with a `token` setting.
 
 With the macOS Keychain, store the token once. The command asks for it:
 
@@ -163,7 +163,7 @@ worklog resolve --from 2026-05-04
 
 ### `worklog jira-sync`
 
-Optional. Looks up the title, the type and the parent of your tickets in Jira, so that reports show titles and `--group-by story` works. Only jira-sync needs an API token. Set the environment variable JIRA_API_TOKEN, or let token_command in the config name a program that prints the token. The variable goes first. worklog never stores the token, and refuses a config with a `token` setting. jira-sync first checks the site, the email address and the token, and stores nothing when Jira doesn't accept them. When a lookup fails later the command stops, but what it stored before stays. A ticket that Jira no longer shows keeps its stored title.
+Optional. Looks up the title, the type and the parent of your tickets in Jira, so that reports show titles and `--group-by story` works. Only jira-sync needs an API token. Set the environment variable JIRA_API_TOKEN, or let token_command in the config name a program that prints the token. The variable goes first. The token must be allowed to read your own profile. worklog never stores the token, and refuses a config with a `token` setting. jira-sync first checks the site, the email address and the token, and stores nothing when Jira doesn't accept them. When a lookup fails later the command stops, but what it stored before stays. A ticket that Jira no longer shows keeps its stored title.
 
 - Effects: network (asks Jira and stores what it says about tickets)
 - Usage: `worklog jira-sync [OPTIONS]`
