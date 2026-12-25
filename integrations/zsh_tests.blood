@@ -40,13 +40,52 @@ test "ids of commands with odd bytes" {
         b": 1780000000:0;a\rb\n: 1780000001:0;c\x0cd\n: 1780000002:0;e\r\n: 1780000003:0;tail\\\nnext\n: 1780000004:0;caf\xc3\xa9\n",
         "2020-01-01",
     )?
-    assert [e.detail.clone() for e in found] == ["a\nb", "c\u{0c}d", "e", "tail\nnext", "caf\u{c3}\u{a9}"]
+    assert [e.detail.clone() for e in found] == ["a\nb", "c\u{0c}d", "e", "tail\nnext", "caf\u{e9}"]
     assert [e.external_id.clone() for e in found] == [
         "1780000000:fcd127ffa1016069006ad91f3f361248f9bdf272",
         "1780000001:d45e293a6aa47d5b0e68f49bf9bfa12750abe514",
         "1780000002:58e6b3a414a1e090dfc6029add0f3555ccba127f",
         "1780000003:e2e22bc54ecf4e19efddd399c9076a98f0707cf5",
         "1780000004:52004386e1df0619eb37dc61c659d1e37694a3d2",
+    ]
+}
+
+/// Commands as zsh writes them, with some bytes escaped, and lines that no zsh writes.
+priv fn written() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b": 1780000000:0;echo plain\n")
+    b.push_bytes(b": 1780000001:0;echo caf\xc3\xa9\n")
+    b.push_bytes(b": 1780000002:0;echo voil\xc3\x83\x80 \xc3\x83\xa5sa \xe2\x80\xa6\n")
+    b.push_bytes(b": 1780000003:0;echo \xf0\x83\xbf\x83\xae\x83\xa9\n")
+    b.push_bytes(b": 1780000004:0;echo \xe6\x83\xb7\xa5\xe6\x83\xbc\xac\xe8\xaa\x83\xbe\n")
+    b.push_bytes(b": 1780000005:0;echo \"caf\xc3\xa9\\\n\xc3\x83\x80\"\n")
+    b.push_bytes(b": 1780000006:0;echo \xff\xc3\xa9\n")
+    b.push_bytes(b": 1780000007:0;echo \xc3\x83\n")
+    b.push_bytes(b": 1780000008:0;echo \xc3\x83x\n")
+    b.into_vec()
+}
+
+test "a command is stored as it was typed" {
+    assert commands_in(written())? == [
+        "echo plain", "echo caf\u{e9}", "echo voil\u{e0} \u{c5}sa \u{2026}", "echo \u{1f389}",
+        "echo \u{65e5}\u{672c}\u{8a9e}", "echo \"caf\u{e9}\n\u{e0}\"",
+        // Not UTF-8, so each byte is a character.
+        "echo \u{ff}\u{c3}\u{a9}", "echo \u{c3}\u{83}", "echo \u{c3}\u{83}x",
+    ]
+}
+
+/// Stored events have these ids, made before commands were read as UTF-8.
+test "the ids of commands come from the bytes in the file" {
+    assert ids_in(written())? == [
+        "1780000000:3b46b7a3767ceaf9e6e9f55009ed42457aaa44ee",
+        "1780000001:7a0e07647acbadfad0f14f4514660455044f530f",
+        "1780000002:7c93196e10fd07a729092707adcf6a764b7168c8",
+        "1780000003:553f647c59773a52b44ffa9a10e53f66537ec14f",
+        "1780000004:91290904c46723b01dc4e240d45cff701042d971",
+        "1780000005:8265c70174bb33282b1ab46a3bea78ce5b1661c7",
+        "1780000006:596eb5d7e46bfc7fce382eef816a5b81860f4634",
+        "1780000007:c27b75b737ab4a7cf7fe59cfe4eb1d7adc12c79a",
+        "1780000008:1e7779bb843bba300b5965353b7e6c61d51eca1c",
     ]
 }
 
