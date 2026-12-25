@@ -10,3 +10,84 @@ pub struct GitConfig {
     /// How many levels below a root a repository may be.
     pub max_depth: u64
 }
+
+priv const GIT: str = "git"
+
+/// The author's commits on every branch of every repository, repository by repository in path order.
+pub fn scan_git(g: GitConfig, options: worklog.core.Sources.ScanOptions) -> Vec<worklog.core.RawEvent>
+needs { std.sys.Fs, std.sys.Process, worklog.core.Progress } fails { worklog.core.Sources.Error } {
+    defer worklog.core.Progress.finish(GIT)
+    let since = options.zone.since_text(options.from)
+    let repos = discover_repos(g.roots, g.max_depth)
+    let found: Vec<worklog.core.RawEvent> = []
+    for i in 0..repos.len() {
+        found.append_move(commits_in(repos[i], g.author, since)?)
+        worklog.core.Progress.step(GIT, i + 1, repos.len())
+    }
+    found
+}
+
+/// The repositories at most `max_depth` levels below `roots`, sorted by path. Folders whose name starts with
+/// a dot are skipped, and so is what lies inside a repository.
+pub fn discover_repos(roots: Vec<str>, max_depth: u64) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    for root in roots {
+        add_repos(std.path.normalize(root), max_depth, mut found)
+    }
+    found.sort()
+    // Roots can overlap.
+    found.dedup()
+    found
+}
+
+priv fn add_repos(folder: str, depth: u64, mut found: Vec<str>) needs { std.sys.Fs } {
+    // A folder, or a file in a linked worktree.
+    let marker = std.path.OsPath.from_str(std.path.join(folder, ".git"))
+    if (try std.sys.Fs.stat_follow_os(marker)).is_ok() {
+        found.push(folder.clone())
+        return
+    }
+    if depth == 0 { return }
+    // What can't be listed holds no repositories: a missing root, a closed folder, a link to a file.
+    for entry in std.sys.Fs.list(folder) ?? [] {
+        if entry.name.starts_with(".") || !(entry.kind is .Dir | .Symlink) { continue }
+        add_repos(std.path.join(folder, entry.name), depth - 1, mut found)
+    }
+}
+
+/// The commits of `author` in one repository since `since`. None when git fails there.
+priv fn commits_in(repo: str, author: str, since: str) -> Vec<worklog.core.RawEvent>
+needs { std.sys.Process } fails { worklog.core.Sources.Error } {
+    let cmd = std.sys.command("git")
+    cmd.args = ["log", "--all", "--author=$author", "--since=$since", "--format=%H%x1f%aI%x1f%s"]
+    cmd.cwd = repo.clone()
+    let output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => fail worklog.core.Sources.Error {
+            source: GIT.clone(),
+            message: "can't run git: ${kind.message()}; is it installed?",
+        },
+    }
+    if !(output.status is .Code(0)) { return [] }
+    let commits: Vec<worklog.core.RawEvent> = []
+    for line in lines_of(output.stdout) {
+        if commit_of(line, repo) is .Some(commit) { commits.push(commit.clone()) }
+    }
+    commits
+}
+
+/// Reads a line of `git log`: an id, a time and a subject, which is missing when the commit has none.
+priv fn commit_of(line: str, repo: str) -> Option<worklog.core.RawEvent> {
+    let fields = line.split("\u{1f}")
+    // Empty fields at the end don't count.
+    while fields.len() > 0 && fields[fields.len() - 1].is_empty() { fields.truncate(fields.len() - 1) }
+    if fields.len() != 2 && fields.len() != 3 { return .None }
+    let at = (try worklog.core.parse_ts(fields[1])).ok()?
+    .Some(worklog.core.RawEvent {
+        external_id: fields[0].clone(),
+        at,
+        repo: (try std.path.file_name(repo)).ok(),
+        kind: "commit",
+        detail: if fields.len() == 3 { fields[2].clone() } else { "" },
+        context: Map.new(),
+    })
+}

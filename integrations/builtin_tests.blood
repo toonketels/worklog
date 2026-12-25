@@ -1,0 +1,61 @@
+namespace worklog.integrations
+
+test "every source is listed, in the order results are saved" {
+    provide { std.sys.MemFs, std.sys.Process.Test, worklog.core.Progress.Null, worklog.core.Sources.BuiltIn(.None, .None, .None) } {
+        assert worklog.core.Sources.list() == [
+            worklog.core.Sources.Info {
+                name: "git",
+                enabled: false,
+                rules: worklog.core.Rules { commit_prefix: true, branch_or_repo: true, repo_day: true },
+                on_conflict: .UpgradeRepo,
+                paths: [],
+            },
+            worklog.core.Sources.Info {
+                name: "claude",
+                enabled: false,
+                rules: worklog.core.Rules { branch_or_repo: true, single_mention: true, repo_day: true },
+                on_conflict: .RefreshDetail,
+                paths: [],
+            },
+            worklog.core.Sources.Info {
+                name: "zsh",
+                enabled: false,
+                rules: worklog.core.Rules {},
+                on_conflict: .Keep,
+                paths: [],
+            },
+        ]
+    }
+}
+
+test "a configured source is enabled and says what it reads" {
+    let git = GitConfig { roots: ["/code", "/more"], author: "Ada", max_depth: 3 }
+    let claude = ClaudeConfig { projects_dir: "/projects" }
+    let zsh = ZshConfig { history: "/history" }
+    provide { std.sys.MemFs, std.sys.Process.Test, worklog.core.Progress.Null, worklog.core.Sources.BuiltIn(.Some(git), .Some(claude), .Some(zsh)) } {
+        let infos = worklog.core.Sources.list()
+        assert [i.name.clone() for i in infos] == ["git", "claude", "zsh"]
+        assert infos.all { i => i.enabled }
+        assert [i.paths.clone() for i in infos] == [["/code", "/more"], ["/projects"], ["/history"]]
+    }
+}
+
+test "scan runs the source with that name" {
+    let git = GitConfig { roots: ["/code"], author: "Ada", max_depth: 3 }
+    let zsh = ZshConfig { history: "/history" }
+    provide { std.sys.MemFs, std.sys.Process.Test, FakeGit, worklog.core.Progress.Null, worklog.core.Sources.BuiltIn(.Some(git), .None, .Some(zsh)) } {
+        put("/code/alpha/.git", "a\u{1f}2026-05-02T10:00:00Z\u{1f}x\n")?
+        std.sys.write_text("/history", ": 1780000000:0;x\n")?
+        let o = options("2026-05-01")?
+        assert [e.kind.clone() for e in worklog.core.Sources.scan("git", o)?] == ["commit"]
+        assert [e.kind.clone() for e in worklog.core.Sources.scan("zsh", o)?] == ["command"]
+        assert (try worklog.core.Sources.scan("claude", o)).err() == .Some(worklog.core.Sources.Error {
+            source: "claude",
+            message: "claude is not configured",
+        })
+        assert (try worklog.core.Sources.scan("Git", o)).err() == .Some(worklog.core.Sources.Error {
+            source: "Git",
+            message: "there is no source called Git",
+        })
+    }
+}

@@ -1,0 +1,42 @@
+namespace worklog.integrations
+
+/// Options for a scan from the start of `day` in `tz`.
+priv fn options_in(move tz: time.TimeZone, day: str) -> worklog.core.Sources.ScanOptions
+fails { std.Malformed, worklog.core.TicketMatcher.Error } {
+    worklog.core.Sources.ScanOptions {
+        from: worklog.core.Day.parse(day)?,
+        zone: worklog.core.Zone.of(move tz),
+        matcher: worklog.core.TicketMatcher.new(["PROJ", "OPS"])?,
+    }
+}
+
+/// Options for a scan from the start of `day` in UTC.
+priv fn options(day: str) -> worklog.core.Sources.ScanOptions
+fails { std.Malformed, worklog.core.TicketMatcher.Error } {
+    options_in(time.TimeZone.utc(), day)?
+}
+
+/// Writes every call to the file `path`, one a line.
+priv layer LogProgress(move path: str): worklog.core.Progress needs { std.sys.Fs } {
+    fn step(name: str, done: u64, total: u64) {
+        append_line(path, "$name $done/$total")
+    }
+    fn finish(name: str) {
+        append_line(path, "$name finished")
+    }
+}
+
+priv fn append_line(path: str, line: str) needs { std.sys.Fs } {
+    let before = std.sys.Fs.read_text(path) ?? ""
+    let written = try std.sys.write_text(path, "$before$line\n")
+    assert written.is_ok()
+}
+
+/// A machine that can't read the file `path`.
+priv layer Unreadable(move path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn read(p: str) -> Vec<u8> fails { std.sys.IoError } {
+        if p == path { fail std.sys.io(.Denied, p) }
+        std.sys.Fs.read(p)?
+    }
+    ..
+}

@@ -1,0 +1,54 @@
+namespace worklog.integrations
+
+priv const CLAUDE: str = "claude"
+
+/// The sources worklog comes with. One whose settings are `.None` is listed, but can't be scanned.
+pub layer worklog.core.Sources.BuiltIn(git: Option<GitConfig>, claude: Option<ClaudeConfig>, zsh: Option<ZshConfig>): worklog.core.Sources
+needs { std.sys.Fs, std.sys.Process, worklog.core.Progress } {
+    fn list() -> Vec<worklog.core.Sources.Info> {
+        [
+            worklog.core.Sources.Info {
+                name: GIT.clone(),
+                enabled: git.is_some(),
+                rules: worklog.core.Rules { commit_prefix: true, branch_or_repo: true, repo_day: true },
+                on_conflict: .UpgradeRepo,
+                paths: match git {
+                    .Some(g) => g.roots.clone(),
+                    .None => [],
+                },
+            },
+            worklog.core.Sources.Info {
+                name: CLAUDE.clone(),
+                enabled: claude.is_some(),
+                rules: worklog.core.Rules { branch_or_repo: true, single_mention: true, repo_day: true },
+                on_conflict: .RefreshDetail,
+                paths: match claude {
+                    .Some(c) => [c.projects_dir.clone()],
+                    .None => [],
+                },
+            },
+            worklog.core.Sources.Info {
+                name: ZSH.clone(),
+                enabled: zsh.is_some(),
+                rules: worklog.core.Rules {},
+                on_conflict: .Keep,
+                paths: match zsh {
+                    .Some(z) => [z.history.clone()],
+                    .None => [],
+                },
+            },
+        ]
+    }
+
+    fn scan(name: str, options: worklog.core.Sources.ScanOptions) -> Vec<worklog.core.RawEvent>
+    fails { worklog.core.Sources.Error } {
+        if name == GIT && git is .Some(g) { return scan_git(g, options)? }
+        if name == CLAUDE && claude is .Some(_) { return [] }
+        if name == ZSH && zsh is .Some(z) { return scan_zsh(z, options)? }
+        let known = name == GIT || name == CLAUDE || name == ZSH
+        fail worklog.core.Sources.Error {
+            source: name.clone(),
+            message: if known { "$name is not configured" } else { "there is no source called $name" },
+        }
+    }
+}

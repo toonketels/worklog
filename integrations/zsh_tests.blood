@@ -1,0 +1,141 @@
+namespace worklog.integrations
+
+/// What a scan from `day` in UTC finds in a history file with these bytes.
+priv fn scan_bytes(history: [u8], day: str) -> Vec<worklog.core.RawEvent>
+fails { std.sys.IoError, std.Malformed, worklog.core.TicketMatcher.Error, worklog.core.Sources.Error } {
+    let o = options(day)?
+    provide { std.sys.MemFs, worklog.core.Progress.Null } {
+        std.sys.Fs.write("/history", history.to_vec())?
+        scan_zsh(ZshConfig { history: "/history" }, o)?
+    }
+}
+
+priv fn commands_in(history: [u8]) -> Vec<str>
+fails { std.sys.IoError, std.Malformed, worklog.core.TicketMatcher.Error, worklog.core.Sources.Error } {
+    [e.detail.clone() for e in scan_bytes(history, "1970-01-01")?]
+}
+
+priv fn ids_in(history: [u8]) -> Vec<str>
+fails { std.sys.IoError, std.Malformed, worklog.core.TicketMatcher.Error, worklog.core.Sources.Error } {
+    [e.external_id.clone() for e in scan_bytes(history, "1970-01-01")?]
+}
+
+test "an entry becomes an event" {
+    let found = scan_bytes(b": 1780000000:0;ls -la\n: 1780000060:12;plain\n", "2020-01-01")?
+    assert found.len() == 2
+    assert found[0] == worklog.core.RawEvent {
+        external_id: "1780000000:e5441b50f290968bf8a6f67037f73f39f3e42549",
+        at: worklog.core.parse_ts("2026-05-28T20:26:40Z")?,
+        repo: .None,
+        kind: "command",
+        detail: "ls -la",
+        context: Map.new(),
+    }
+    assert found[1].detail == "plain"
+}
+
+/// Ids that stored events have. A change here makes a rescan add every event again.
+test "ids of commands with odd bytes" {
+    let found = scan_bytes(
+        b": 1780000000:0;a\rb\n: 1780000001:0;c\x0cd\n: 1780000002:0;e\r\n: 1780000003:0;tail\\\nnext\n: 1780000004:0;caf\xc3\xa9\n",
+        "2020-01-01",
+    )?
+    assert [e.detail.clone() for e in found] == ["a\nb", "c\u{0c}d", "e", "tail\nnext", "caf\u{c3}\u{a9}"]
+    assert [e.external_id.clone() for e in found] == [
+        "1780000000:fcd127ffa1016069006ad91f3f361248f9bdf272",
+        "1780000001:d45e293a6aa47d5b0e68f49bf9bfa12750abe514",
+        "1780000002:58e6b3a414a1e090dfc6029add0f3555ccba127f",
+        "1780000003:e2e22bc54ecf4e19efddd399c9076a98f0707cf5",
+        "1780000004:52004386e1df0619eb37dc61c659d1e37694a3d2",
+    ]
+}
+
+test "only a full prefix starts an entry" {
+    let history = b": 1780000000:0;cat <<X\none\n: not an entry\n:1780000001:0;x\n: 1780000001:;x\n: 1780000001;x\n: :0;x\n : 1780000001:0;x\nX\n: 1780000002:0;x\n"
+    assert commands_in(history)? == [
+        "cat <<X\none\n: not an entry\n:1780000001:0;x\n: 1780000001:;x\n: 1780000001;x\n: :0;x\n : 1780000001:0;x\nX",
+        "x",
+    ]
+}
+
+test "lines before the first entry are skipped" {
+    assert commands_in(b"stray\n\n\\\n: 1780000000:0;x\n")? == ["x"]
+    assert commands_in(b"stray")? == []
+    assert commands_in(b"")? == []
+}
+
+test "each line break takes one backslash from the line before it" {
+    assert commands_in(b": 1780000000:0;x \"one \\\ntwo\"")? == ["x \"one \ntwo\""]
+    assert commands_in(b": 1780000000:0;x one \\\\\ntwo")? == ["x one \\\ntwo"]
+    assert commands_in(b": 1780000000:0;\\\n\\\n\\\n")? == ["\n\n\\"]
+    // The one on the last line stays.
+    assert commands_in(b": 1780000000:0;x\\\n: 1780000001:0;x\\")? == ["x\\", "x\\"]
+}
+
+test "empty lines and commands count" {
+    assert commands_in(b": 1780000000:0;\n: 1780000001:0;x\n\n")? == ["", "x\n"]
+    assert commands_in(b": 1780000000:0;x\r\r\ny")? == ["x\n\ny"]
+}
+
+/// The byte 0x85 ends a line for the pattern that finds entries, but not when the file is cut in lines.
+test "a line with the byte 0x85 is not an entry" {
+    assert commands_in(b": 1780000000:0;x\n: 1780000001:0;a\x85b\n: 1780000002:0;y\n")? == [
+        "x\n: 1780000001:0;a\u{85}b",
+        "y",
+    ]
+    assert commands_in(b": 1780000000:0;a\x85\n")? == []
+}
+
+test "repeats in the same second are numbered in file order" {
+    let ids = ids_in(b": 1780000000:0;x\n: 1780000000:5;x\n: 1780000001:0;x\n: 1780000000:0;y\n: 1780000000:0;x\n")?
+    let x = "11f6ad8ec52a2984abaafd7c3b516503785c2072"
+    assert ids == [
+        "1780000000:$x",
+        "1780000000:$x:1",
+        "1780000001:$x",
+        "1780000000:95cb0bfd2977c761298d9624e4b4d4c72a39974a",
+        "1780000000:$x:2",
+    ]
+    // Leading zeros don't make another second.
+    assert ids_in(b": 01780000000:0;x\n: 1780000000:0;x\n")? == ["1780000000:$x", "1780000000:$x:1"]
+}
+
+test "a time that is too large skips only its entry" {
+    let history = b": 1780000000:0;x\n: 9223372036854775808:0;big\nmore\n: 9223372036854775807:0;big\n: 9223372037:0;big\n: 1780000001:99999999999999999999;y\n"
+    assert commands_in(history)? == ["x", "y"]
+    // The last second there is.
+    assert commands_in(b": 9223372036:0;x\n")? == ["x"]
+}
+
+test "commands from the start of the first day count" {
+    // 2026-05-28 starts at 1779919200 in Berlin.
+    let history = b": 1779919199:0;before\n: 1779919200:0;at\n: 1779919201:0;after\n"
+    provide { std.sys.SystemFs } {
+        let o = options_in(time.load_system("Europe/Berlin")?, "2026-05-28")?
+        provide { std.sys.MemFs, worklog.core.Progress.Null } {
+            std.sys.Fs.write("/history", history.to_vec())?
+            let found = scan_zsh(ZshConfig { history: "/history" }, o)?
+            assert [e.detail.clone() for e in found] == ["at", "after"]
+        }
+    }
+}
+
+test "without a history file there are no events" {
+    let o = options("2020-01-01")?
+    provide { std.sys.MemFs, LogProgress("/log") } {
+        assert scan_zsh(ZshConfig { history: "/none/history" }, o)? == []
+        assert std.sys.Fs.read_text("/log")? == "zsh finished\n"
+    }
+}
+
+test "a history file that can't be read is an error" {
+    let o = options("2020-01-01")?
+    provide { std.sys.MemFs, LogProgress("/log"), Unreadable("/history") } {
+        std.sys.write_text("/history", ": 1780000000:0;x\n")?
+        assert (try scan_zsh(ZshConfig { history: "/history" }, o)).err() == .Some(worklog.core.Sources.Error {
+            source: "zsh",
+            message: "can't read /history: ${std.sys.IoKind.Denied.message()}",
+        })
+        assert std.sys.Fs.read_text("/log")? == "zsh finished\n"
+    }
+}

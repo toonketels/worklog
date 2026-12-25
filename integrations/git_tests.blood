@@ -1,0 +1,254 @@
+namespace worklog.integrations
+
+/// Runs commands that don't say otherwise without the git settings of the machine and its user.
+priv layer PlainGit(move path: str): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let plain = cmd.clone()
+        if plain.env is .None {
+            plain.env = .Some(["PATH=$path", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1"])
+        }
+        std.sys.Process.run_status(plain)?
+    }
+    ..
+}
+
+/// A git that prints the text of the `.git` file of the repository it runs in, or fails when that is
+/// `broken`. It notes its folder and arguments in `/calls`.
+priv layer FakeGit: std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        append_line("/calls", "${cmd.cwd}: ${cmd.program} ${std.text.join(cmd.args, " ")}")
+        let printed = std.sys.Fs.read_text(std.path.join(cmd.cwd, ".git")) ?? ""
+        if printed == "broken" {
+            return std.sys.Output { status: .Code(128), stdout: "a\u{1f}2026-05-02T10:00:00Z\u{1f}x\n", stderr: "fatal" }
+        }
+        std.sys.Output { status: .Code(0), stdout: printed, stderr: "" }
+    }
+    ..
+}
+
+/// A machine without git.
+priv layer NoGit: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        fail std.sys.io(.NotFound, cmd.program)
+    }
+    ..
+}
+
+/// Runs git in `dir` as Ada Example at `date`.
+priv fn git(dir: str, date: str, args: Vec<str>) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.args = args.clone()
+    cmd.cwd = dir.clone()
+    cmd.env = .Some([
+        "PATH=${std.sys.Env.var("PATH") ?? ""}",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_AUTHOR_NAME=Ada Example",
+        "GIT_AUTHOR_EMAIL=ada@example.com",
+        "GIT_AUTHOR_DATE=$date",
+        "GIT_COMMITTER_NAME=Ada Example",
+        "GIT_COMMITTER_EMAIL=ada@example.com",
+        "GIT_COMMITTER_DATE=$date",
+    ])
+    assert std.sys.Process.run_status(cmd)?.status is .Code(0)
+}
+
+priv fn make_repo(dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    git(dir, "2026-05-01T09:00:00Z", ["init", "-q", "-b", "main"])?
+}
+
+priv fn commit(dir: str, date: str, message: str) needs { std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    git(dir, date, ["commit", "-q", "--allow-empty", "--allow-empty-message", "-m", message.clone()])?
+}
+
+priv fn config(root: str) -> GitConfig {
+    GitConfig { roots: [root.clone()], author: "Ada", max_depth: 3 }
+}
+
+/// Makes the file `path` with `text`, and its folder.
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.write_text(path, text)?
+}
+
+test "commits of the author become events" {
+    provide { std.sys.SystemEnv } {
+        let path = std.sys.Env.var("PATH") ?? ""
+        provide { std.sys.SystemFs, std.sys.SystemProcess, PlainGit(move path), worklog.core.Progress.Null } {
+            let t = std.r#test.TempDir.with_prefix("git")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let alpha = t.join("alpha")?
+            make_repo(alpha)?
+            commit(alpha, "2026-05-02T10:00:00+02:00", "PROJ-1: first\n\nbody")?
+            commit(alpha, "2026-05-03T10:00:00+02:00", "plain second")?
+            commit(alpha, "2026-05-04T10:00:00Z", "")?
+            git(alpha, "2026-05-05T10:00:00Z", ["checkout", "-q", "-b", "other"])?
+            commit(alpha, "2026-05-05T10:00:00Z", "on another branch")?
+            git(alpha, "2026-05-05T10:00:00Z", ["checkout", "-q", "main"])?
+
+            let found = scan_git(config(t.path()), options("2026-05-01")?)?
+            found.sort_by { a, b => a.at.cmp(b.at) }
+            assert [e.detail.clone() for e in found] == ["PROJ-1: first", "plain second", "", "on another branch"]
+            let first = found[0].clone()
+            assert first.external_id.len() == 40 && std.enc.is_lower_hex(first.external_id)
+            assert first == worklog.core.RawEvent {
+                external_id: first.external_id.clone(),
+                at: worklog.core.parse_ts("2026-05-02T08:00:00Z")?,
+                repo: .Some("alpha"),
+                kind: "commit",
+                detail: "PROJ-1: first",
+                context: Map.new(),
+            }
+            assert scan_git(config(t.path()), options("2026-05-05")?)?.len() == 1
+            let nobody = GitConfig { author: "Nobody", ..config(t.path()) }
+            assert scan_git(nobody, options("2026-05-01")?)? == []
+        }
+    }
+}
+
+test "a subject that is not UTF-8 gets replacement characters" {
+    provide { std.sys.SystemEnv } {
+        let path = std.sys.Env.var("PATH") ?? ""
+        provide { std.sys.SystemFs, std.sys.SystemProcess, PlainGit(move path), worklog.core.Progress.Null } {
+            let t = std.r#test.TempDir.with_prefix("git")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            let alpha = t.join("alpha")?
+            make_repo(alpha)?
+            std.sys.Fs.write(t.join("message")?, b"caf\xe9 \xe2\x82 x\n")?
+            // With an encoding it doesn't know, git keeps and prints the bytes as they are.
+            let raw: Vec<str> = ["-c", "i18n.commitEncoding=none", "commit", "-q", "--allow-empty", "-F", "../message"]
+            git(alpha, "2026-05-02T10:00:00Z", raw)?
+            let found = scan_git(config(t.path()), options("2026-05-01")?)?
+            assert [e.detail.clone() for e in found] == ["caf\u{fffd} \u{fffd} x"]
+        }
+    }
+}
+
+test "the same commit in two checkouts has one id" {
+    provide { std.sys.SystemEnv } {
+        let path = std.sys.Env.var("PATH") ?? ""
+        provide { std.sys.SystemFs, std.sys.SystemProcess, PlainGit(move path), worklog.core.Progress.Null } {
+            let t = std.r#test.TempDir.with_prefix("git")?
+            defer std.r#test.TempDir.close_quiet(move t)
+            make_repo(t.join("alpha")?)?
+            commit(t.join("alpha")?, "2026-05-02T10:00:00Z", "x")?
+            git(t.path(), "2026-05-02T10:00:00Z", ["clone", "-q", "alpha", "my-app"])?
+            // A linked worktree has a file called .git.
+            git(t.join("alpha")?, "2026-05-02T10:00:00Z", ["worktree", "add", "-q", "../proj_7", "-b", "proj_7"])?
+            assert std.sys.Fs.stat(t.join("proj_7/.git")?)?.kind is .File
+            let found = scan_git(config(t.path()), options("2026-05-01")?)?
+            assert [e.repo.clone() ?? "" for e in found] == ["alpha", "my-app", "proj_7"]
+            assert found[1].external_id == found[0].external_id
+            assert found[2].external_id == found[0].external_id
+        }
+    }
+}
+
+test "git runs once in each repository, in path order" {
+    provide { std.sys.MemFs, std.sys.Process.Test, FakeGit, LogProgress("/log") } {
+        put("/code/my-app/.git", "b\u{1f}2026-05-02T12:00:00+02:00\u{1f}two\n")?
+        put("/code/alpha/.git", "a\u{1f}2026-05-02T10:00:00Z\u{1f}one\n")?
+        let o = options_in(time.TimeZone.fixed(7200, "X"), "2026-05-01")?
+        let found = scan_git(config("/code"), o)?
+        assert [e.external_id.clone() for e in found] == ["a", "b"]
+        let args = "git log --all --author=Ada --since=2026-05-01T00:00+02:00 --format=%H%x1f%aI%x1f%s"
+        assert std.sys.Fs.read_text("/calls")? == "/code/alpha: $args\n/code/my-app: $args\n"
+        assert std.sys.Fs.read_text("/log")? == "git 1/2\ngit 2/2\ngit finished\n"
+    }
+}
+
+test "only lines with an id, a time and at most one subject are commits" {
+    provide { std.sys.MemFs, std.sys.Process.Test, FakeGit, worklog.core.Progress.Null } {
+        let at = "\u{1f}2026-05-02T10:00:00Z"
+        put(
+            "/code/alpha/.git",
+            "a$at\nb$at\u{1f}\nc$at\u{1f}x\u{1f}y\nd\n\ne\u{1f}yesterday\u{1f}x\nf$at\u{1f}x\u{1f}\ng$at\u{1f}cut\rhere\nh$at\u{1f}x\r\ni$at\u{1f}last",
+        )?
+        let found = scan_git(config("/code"), options("2026-05-01")?)?
+        assert ["${e.external_id}=${e.detail}" for e in found] == ["a=", "b=", "f=x", "g=cut", "h=x", "i=last"]
+    }
+}
+
+test "a repository where git fails has no events" {
+    provide { std.sys.MemFs, std.sys.Process.Test, FakeGit, LogProgress("/log") } {
+        put("/code/alpha/.git", "broken")?
+        put("/code/my-app/.git", "b\u{1f}2026-05-02T12:00:00Z\u{1f}x\n")?
+        let found = scan_git(config("/code"), options("2026-05-01")?)?
+        assert [e.external_id.clone() for e in found] == ["b"]
+        assert std.sys.Fs.read_text("/log")? == "git 1/2\ngit 2/2\ngit finished\n"
+    }
+}
+
+test "without git the scan fails" {
+    provide { std.sys.MemFs, std.sys.Process.Test, NoGit, LogProgress("/log") } {
+        // Nothing to run it for.
+        assert scan_git(config("/code"), options("2026-05-01")?)? == []
+        put("/code/alpha/.git", "")?
+        let failure = (try scan_git(config("/code"), options("2026-05-01")?)).err()
+        assert failure == .Some(worklog.core.Sources.Error {
+            source: "git",
+            message: "can't run git: ${std.sys.IoKind.NotFound.message()}; is it installed?",
+        })
+        assert std.sys.Fs.read_text("/log")? == "git finished\ngit finished\n"
+    }
+}
+
+test "repositories are found down to the maximum depth" {
+    provide { std.sys.MemFs } {
+        put("/code/my-app/.git/HEAD", "x")?
+        put("/code/my-app/inner/.git/HEAD", "x")?
+        put("/code/alpha/.git", "gitdir: x")?
+        put("/code/a/b/alpha/.git/HEAD", "x")?
+        put("/code/a/b/c/alpha/.git/HEAD", "x")?
+        put("/code/.hidden/alpha/.git/HEAD", "x")?
+        put("/code/notes.txt", "x")?
+        assert discover_repos(["/code"], 3) == ["/code/a/b/alpha", "/code/alpha", "/code/my-app"]
+        assert discover_repos(["/code"], 4) == [
+            "/code/a/b/alpha",
+            "/code/a/b/c/alpha",
+            "/code/alpha",
+            "/code/my-app",
+        ]
+        assert discover_repos(["/code"], 0) == []
+        // A root may be a repository, and its own name may start with a dot.
+        assert discover_repos(["/code/alpha"], 0) == ["/code/alpha"]
+        assert discover_repos(["/code/.hidden/"], 1) == ["/code/.hidden/alpha"]
+        assert discover_repos(["/none", "/code/notes.txt"], 3) == []
+    }
+}
+
+test "roots that overlap give each repository once, sorted by path" {
+    provide { std.sys.MemFs } {
+        put("/code/my-app/.git/HEAD", "x")?
+        put("/code/alpha/.git/HEAD", "x")?
+        put("/a/alpha/.git/HEAD", "x")?
+        assert discover_repos(["/code/my-app", "/code/", "/a"], 3) == ["/a/alpha", "/code/alpha", "/code/my-app"]
+    }
+}
+
+test "links to folders are followed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let t = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let code = t.join("code")?
+        std.sys.Fs.make_dir_all(t.join("far/alpha/.git")?)?
+        std.sys.Fs.make_dir_all("$code/dangling")?
+        std.sys.Fs.symlink(t.join("far/alpha")?, "$code/linked")?
+        std.sys.Fs.symlink(code, "$code/loop")?
+        std.sys.Fs.symlink("/none", "$code/gone")?
+        // Not a repository: what .git should be isn't there.
+        std.sys.Fs.symlink("/none", "$code/dangling/.git")?
+        assert discover_repos([code.clone()], 2) == ["$code/linked", "$code/loop/linked"]
+    }
+}
+
+test "folders that can't be read are skipped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let t = std.r#test.TempDir.with_prefix("git")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.create_dir_mode(t.join("closed")?, 0)?
+        std.sys.Fs.make_dir_all(t.join("alpha/.git")?)?
+        assert discover_repos([t.path()], 3) == [t.join("alpha")?]
+    }
+}

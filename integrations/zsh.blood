@@ -6,3 +6,100 @@ pub struct ZshConfig {
     /// The zsh history file.
     pub history: str
 }
+
+priv const ZSH: str = "zsh"
+
+priv const NANOS_PER_SECOND: i64 = 1_000_000_000
+
+/// The first line of a command in the history, `: <epoch>:<duration>;<command>`.
+priv struct Entry {
+    /// Digits only.
+    epoch: str
+    /// UTF-8. Bytes, because a long command grows line by line and its end is cut off again.
+    command: std.bytes.Bytes
+}
+
+/// The commands in the zsh history, in file order. Without a history file there are none.
+pub fn scan_zsh(z: ZshConfig, options: worklog.core.Sources.ScanOptions) -> Vec<worklog.core.RawEvent>
+needs { std.sys.Fs, worklog.core.Progress } fails { worklog.core.Sources.Error } {
+    defer worklog.core.Progress.finish(ZSH)
+    let bytes = try { std.sys.Fs.read(z.history)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound | .NotDir => return [],
+        std.sys.IoError { kind, .. } => fail worklog.core.Sources.Error {
+            source: ZSH.clone(),
+            message: "can't read ${z.history}: ${kind.message()}",
+        },
+    }
+    let cutoff = options.zone.start_of(options.from)
+    let found: Vec<worklog.core.RawEvent> = []
+    // How often each id was seen. This counts events before the cutoff too, so that an event keeps its
+    // number when the first day changes.
+    let seen: Map<str, u64> = Map.new()
+    for entry in entries_of(lines_of(from_latin1(bytes))) {
+        let .Some(second) = (try std.num.parse_i64(entry.epoch)).ok() else { continue }
+        let .Some(ns) = (try second.checked_mul(NANOS_PER_SECOND)).ok() else { continue }
+        let at = std.time.Timestamp { ns }
+        // `second`, not the text, which can have leading zeros.
+        let id = "$second:${std.enc.hex_str(std.crypto.sha1(entry.command))}"
+        let repeats = seen.get(id) ?? 0
+        seen.insert(id.clone(), repeats + 1)
+        if at.ns < cutoff.ns { continue }
+        found.push(worklog.core.RawEvent {
+            external_id: if repeats == 0 { id } else { "$id:$repeats" },
+            at,
+            repo: .None,
+            kind: "command",
+            detail: std.text.from_utf8_lossy(entry.command),
+            context: Map.new(),
+        })
+    }
+    found
+}
+
+/// Each byte as the character with that number. History files hold bytes that aren't UTF-8, and the ids of
+/// stored events are hashes of text read this way.
+priv fn from_latin1(bytes: [u8]) -> str {
+    let text = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        let _ = text.push_scalar(b.to_u32())
+    }
+    text.into_str_lossy()
+}
+
+/// The commands in `lines`, with their continuation lines. Lines before the first entry are skipped.
+priv fn entries_of(lines: Vec<str>) -> Vec<Entry> {
+    let entries: Vec<Entry> = []
+    for line in lines {
+        let first = entry_of(line)
+        if move first is .Some(entry) {
+            entries.push(move entry)
+            continue
+        }
+        if entries.is_empty() { continue }
+        let last = entries.len() - 1
+        // zsh writes a line break in a command as a backslash and a line break.
+        let length = entries[last].command.len()
+        if entries[last].command.view_of().ends_with(b"\\") { entries[last].command.truncate(length - 1) }
+        entries[last].command.push_byte('\n')
+        entries[last].command.push_str(line)
+    }
+    entries
+}
+
+/// `line` as the first line of a command, if it is one.
+priv fn entry_of(line: str) -> Option<Entry> {
+    // U+0085 is a line end too, so no entry can hold it. Changing this would change the ids of events.
+    if !line.starts_with(": ") || line.contains("\u{85}") { return .None }
+    let epoch_end = digits_end(line, 2)
+    if epoch_end == 2 || !line[epoch_end..].starts_with(":") { return .None }
+    let duration_end = digits_end(line, epoch_end + 1)
+    if duration_end == epoch_end + 1 || !line[duration_end..].starts_with(";") { return .None }
+    .Some(Entry { epoch: line[2..epoch_end].clone(), command: std.bytes.Bytes.from_vec(std.bytes.of_str(line[duration_end + 1..])) })
+}
+
+/// Where the ASCII digits that start at `from` end.
+priv fn digits_end(line: str, from: u64) -> u64 {
+    let end = from
+    while end < line.len() && std.text.is_ascii_digit(line.byte(end)) { end += 1 }
+    end
+}

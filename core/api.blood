@@ -174,3 +174,54 @@ pub struct AutoRow {
     pub reason: str
     pub confidence: Confidence
 }
+
+/// Hears how far a slow operation is.
+pub shareable service Progress {
+    /// `done` of the `total` parts of `name` are finished.
+    fn step(name: str, done: u64, total: u64);
+    /// `name` has ended, also when it failed.
+    fn finish(name: str);
+}
+
+/// Shows nothing.
+pub layer Progress.Null: Progress {
+    fn step(_name: str, _done: u64, _total: u64) {}
+    fn finish(_name: str) {}
+}
+
+/// What is known about a source without reading it.
+@derive(Eq, Show)
+pub struct Sources.Info {
+    /// Stored with each event. Lower-case letters, digits and `-` only.
+    pub name: str
+    /// Whether the user configured it.
+    pub enabled: bool
+    pub rules: Rules
+    pub on_conflict: OnConflict
+    /// The files and folders it reads. Empty when it isn't configured.
+    pub paths: Vec<str>
+}
+
+/// What a scan looks for.
+pub struct Sources.ScanOptions {
+    /// The first day whose events count, in `zone`.
+    pub from: Day
+    pub zone: Zone
+    pub matcher: TicketMatcher
+}
+
+/// Why a source can't be read, in words for the user. It never quotes what the source holds.
+@derive(Eq, Show)
+pub struct Sources.Error {
+    /// The name of the source.
+    pub source: str
+    pub message: str
+}
+
+/// The places events come from.
+pub shareable service Sources {
+    /// Every known source, enabled or not, in the order their results are saved.
+    fn list() -> Vec<Sources.Info>;
+    /// The events of the source called `name`. Fails when it is unknown or isn't configured.
+    fn scan(name: str, options: Sources.ScanOptions) -> Vec<RawEvent> fails { Sources.Error };
+}
