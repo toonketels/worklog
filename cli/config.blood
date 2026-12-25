@@ -243,7 +243,7 @@ pub fn Config.jira_for_sync(c: Config) -> worklog.integrations.JiraConfig fails 
 pub fn config_path(flag: Option<std.path.OsPath>) -> std.path.OsPath needs { std.sys.Env } fails { Config.Error } {
     if flag is .Some(path) {
         if path.is_empty() { fail Config.Error { message: "--config needs a path" } }
-        return path.clone()
+        return expand_home("--config", path)?
     }
     let .Some(folder) = user_folder("XDG_CONFIG_HOME", ".config") else {
         fail Config.Error { message: "can't find the config: HOME is not set to an absolute path; use --config" }
@@ -256,9 +256,11 @@ pub fn database_path(flag: Option<std.path.OsPath>, c: Option<Config>) -> str
 needs { std.sys.Env } fails { Config.Error } {
     if flag is .Some(path) {
         if path.is_empty() { fail Config.Error { message: "--db needs a path" } }
-        return utf8("--db", path)?
+        return utf8("--db", expand_home("--db", path)?)?
     }
-    if env_path("WORKLOG_DB") is .Some(path) { return utf8("WORKLOG_DB", path)? }
+    if env_path("WORKLOG_DB") is .Some(path) {
+        return utf8("WORKLOG_DB", expand_home("WORKLOG_DB", path)?)?
+    }
     if c is .Some(config) {
         if config.database is .Some(path) { return path.clone() }
     }
@@ -297,6 +299,26 @@ priv fn user_folder(xdg: str, below_home: str) -> Option<std.path.OsPath> needs 
     if env_folder(xdg) is .Some(folder) { return .Some(folder.clone()) }
     let .Some(home) = env_folder("HOME") else { return .None }
     .Some(home.join_str(below_home))
+}
+
+/// `path` with the home folder for a `~` at its start, which a shell leaves alone in `--db=~/x.db`. `what` is
+/// where the path comes from.
+priv fn expand_home(what: str, path: std.path.OsPath) -> std.path.OsPath needs { std.sys.Env } fails { Config.Error } {
+    let bytes = path.view_of()
+    if bytes.len() == 0 || bytes[0] != '~' { return path.clone() }
+    if bytes.len() > 1 && bytes[1] != '/' {
+        fail Config.Error { message: "$what is ${path.display_safe()}, but only ~/ is a home folder" }
+    }
+    let .Some(home) = env_folder("HOME") else {
+        fail Config.Error { message: "$what starts with ~, but HOME is not set to an absolute path" }
+    }
+    if bytes.len() == 1 { return home.clone() }
+    let folder = home.view_of()
+    let end = if folder[folder.len() - 1] == '/' { folder.len() - 1 } else { folder.len() }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(folder[0..end])
+    out.push_bytes(bytes[1..bytes.len()])
+    std.path.OsPath.from_owned_bytes(move out)
 }
 
 priv fn utf8(what: str, path: std.path.OsPath) -> str fails { Config.Error } {

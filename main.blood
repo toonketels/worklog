@@ -1,5 +1,16 @@
 namespace worklog
 
 pub fn main() -> u8 {
-    0
+    provide { std.os.Libc } {
+        if (try worklog.cli.hold_streams()) is .Err(e) {
+            // Ignores a failure of its own: stderr may be the stream that is closed.
+            std.os.write_stderr(std.bytes.of_str("worklog: can't open /dev/null: ${e.message()}\n"))
+            return 1
+        }
+    }
+    provide { worklog.cli.Machine } {
+        // A closed pipe must be an error of the write, not the end of the program.
+        std.sys.Process.ignore_sigpipe()
+        worklog.cli.run(std.os.args_bytes())
+    }
 }

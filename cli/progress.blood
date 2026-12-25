@@ -70,9 +70,10 @@ priv const GAP: str = "   "
 /// command has been running. A line of more than `width` characters is cut; 0 is no limit.
 pub fn status_line(verb: str, steps: Vec<Step>, frame: u64, seconds: u64, width: u64) -> worklog.core.Line {
     let spinner = SPINNER[frame % SPINNER.len()]
-    let spans: Vec<worklog.core.Span> = [span_of(spinner, .Command), span_of(" ", .Value), span_of(one_line(verb), .Heading)]
+    let spans: Vec<worklog.core.Span> = [span_of(spinner, .Command), span_of(" ", .Value)]
+    spans.push(span_of(worklog.core.one_line(verb), .Heading))
     for step in steps {
-        spans.push(span_of("$GAP${one_line(step.name)} ", .Value))
+        spans.push(span_of("$GAP${worklog.core.one_line(step.name)} ", .Value))
         if step.state != .Done && step.total > 0 {
             spans.push(span_of("${step.done}/${step.total} ", .Muted))
         }
@@ -88,16 +89,6 @@ pub fn status_line(verb: str, steps: Vec<Step>, frame: u64, seconds: u64, width:
 
 priv fn span_of(text: str, role: worklog.core.Role) -> worklog.core.Span {
     worklog.core.Span { text: text.clone(), role }
-}
-
-/// `text` with a space for each control character, which could move the cursor or break the line.
-priv fn one_line(text: str) -> str {
-    let out = ""
-    for c in text.chars() {
-        let is_control = c < 0x20 || (c >= 0x7f && c < 0xa0)
-        out.push_scalar(if is_control { 0x20 } else { c })
-    }
-    out
 }
 
 /// `1:07`, or `1:00:07` from an hour on.
@@ -132,6 +123,7 @@ priv fn cut(spans: Vec<worklog.core.Span>, width: u64) -> Vec<worklog.core.Span>
     kept
 }
 
+priv const STDOUT: i32 = 1
 priv const STDERR: i32 = 2
 /// Work that ends sooner shows nothing, so quick commands don't flicker.
 priv const FIRST_DRAW_NS: u64 = 200_000_000

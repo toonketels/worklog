@@ -1,0 +1,200 @@
+namespace worklog.cli
+
+// The questions of `worklog resolve`.
+
+/// The reason of an answer without one.
+priv const DEFAULT_REASON: str = "resolved:block"
+
+/// What is known before the first question. Answers don't change it.
+priv struct Questions {
+    zone: worklog.core.Zone
+    matcher: worklog.core.TicketMatcher
+    events: Vec<worklog.core.Judged>
+    queue: Vec<worklog.core.Block>
+    /// A ticket as the user could type it.
+    example: str
+}
+
+/// Whether to go on after a question.
+@derive(Copy, Eq)
+priv enum Next {
+    Continue
+    Stop
+}
+
+/// Asks about each block of the range without a sure decision, and stores each answer before the next question.
+pub fn resolve(c: Config, range: Range, look: Look)
+needs {
+    worklog.core.Progress, ProgressBoard, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc,
+    std.tasks.Tasks,
+} fails { Fault } {
+    let zone = zone_for(c)?
+    let matcher = matcher_for(c)?
+    let _ = refresh(c, look)?
+    let events = all_judged() catch { e => fail .Store(worklog.store.Error.of(e)) }
+    let bs = worklog.core.blocks(events.clone(), c.gap, c.pad)
+    let queue = worklog.core.resolve_queue(bs, zone, range.from, range.to)
+    if queue.is_empty() { return say("queue empty — nothing to resolve\n")? }
+    let q = Questions { zone, matcher, events, queue, example: example_ticket(c) }
+    let input = Input { read: std.bytes.Bytes.new(), at: 0 }
+    for i in 0..q.queue.len() {
+        say(paint(question(q, i), look.output))?
+        if ask(q, q.queue[i], mut input)? == .Stop { break }
+    }
+    say("resolve done — run `worklog report` to see the hours with your answers\n")?
+}
+
+priv fn all_judged() -> Vec<worklog.core.Judged> needs { sql.Db } fails { sql.Error } {
+    worklog.core.judge(worklog.store.all_events()?, worklog.store.current_attributions()?)
+}
+
+priv fn example_ticket(c: Config) -> str {
+    let key = match c.jira {
+        .Some(jira) => jira.project_keys.get_cloned(0) ?? "PROJ",
+        .None => "PROJ",
+    }
+    "$key-12"
+}
+
+/// The lines that describe the block at `index` of the queue.
+priv fn question(q: Questions, index: u64) -> Vec<worklog.core.Line> {
+    let b = q.queue[index]
+    let day = q.zone.day_of(b.start)
+    let hours = worklog.core.hours(std.time.between(b.start, b.end()).ns / 1_000_000_000)
+    let times = "${q.zone.hhmm(b.start)}–${q.zone.hhmm(b.end())}"
+    let what = "${b.events.len()} events (${counted_sources(b)}${most_used_repo(b)})"
+    let lines: Vec<worklog.core.Line> = [
+        one("[${index + 1}/${q.queue.len()}] ${day.to_str()}  $times · ${hours}h · $what", .Heading),
+        one("  sample: ${sample(b)}", .Value),
+    ]
+    if worklog.core.suggest_ticket(q.events, day, q.zone) is .Some(ticket) {
+        lines.push(one("  suggestion: ${worklog.core.one_line(ticket)} (most-active ticket that day)", .Muted))
+    }
+    lines
+}
+
+/// How often each text is in `texts`, sorted by text.
+priv fn tally(texts: Vec<str>) -> Vec<(str, u64)> {
+    let counts: Map<str, u64> = Map.new()
+    for text in texts { counts.insert(text.clone(), (counts.lookup(text) ?? 0) + 1) }
+    let pairs = counts.entries()
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    pairs
+}
+
+/// `3 git, 1 zsh`
+priv fn counted_sources(b: worklog.core.Block) -> str {
+    let counts = tally([j.event.source.clone() for j in b.events])
+    worklog.core.one_line(std.text.join(["${pair.1} ${pair.0}" for pair in counts], ", "))
+}
+
+/// ` @ ` and the repo of the most events; of equally frequent ones, the first in text order.
+priv fn most_used_repo(b: worklog.core.Block) -> str {
+    let best = ""
+    let most: u64 = 0
+    for pair in tally([repo.clone() for j in b.events if j.event.repo is .Some(repo)]) {
+        if pair.1 > most {
+            best = " @ ${worklog.core.one_line(pair.0)}"
+            most = pair.1
+        }
+    }
+    best
+}
+
+/// The start of the first text that isn't empty.
+priv fn sample(b: worklog.core.Block) -> str {
+    for j in b.events {
+        if !j.event.detail.is_empty() { return worklog.core.one_line(worklog.core.excerpt(j.event.detail)) }
+    }
+    ""
+}
+
+/// Reads answers until one settles what to do with the block. The end of the input counts as `q`.
+priv fn ask(q: Questions, b: worklog.core.Block, mut input: Input) -> Next
+needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    while true {
+        say("  > ")?
+        let line = input.next_line() catch { e => fail .Io(e) }
+        let .Some(text) = line else {
+            // Nobody pressed Enter after the prompt.
+            say("\n")?
+            return .Stop
+        }
+        match worklog.core.parse_answer(text, q.matcher) {
+            .Some(answer) => match answer {
+                .Assign { ticket, reason } => {
+                    decide_block(b, .Ticket(ticket.clone()), reason ?? DEFAULT_REASON)?
+                    return .Continue
+                },
+                .NotWork => {
+                    decide_block(b, .Other, DEFAULT_REASON)?
+                    return .Continue
+                },
+                .Skip => return .Continue,
+                .Quit => return .Stop,
+                .Show => say(events_text(b))?,
+            },
+            .None => say("  answers: ${q.example} [reason] | n | s | ? | q\n")?,
+        }
+    }
+    .Stop
+}
+
+/// The longest answer in bytes.
+priv const LONGEST: u64 = 65_536
+
+/// What was read from standard input, used up to `at`. Not `std.io.StdinLineReader`, which can't go on after a line
+/// that is too long.
+priv struct Input {
+    read: std.bytes.Bytes
+    at: u64
+}
+
+/// The next line, or `.None` at the end. One that is too long or isn't UTF-8 is empty, because it is no answer.
+priv fn Input.next_line(mut i: Input) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    let is_started = false
+    let fits = true
+    while true {
+        if i.at == i.read.len() {
+            i.read = std.bytes.Bytes.new()
+            i.at = 0
+            if std.sys.Stdio.read_in(mut i.read)? == 0 {
+                if !is_started { return .None }
+                break
+            }
+        }
+        is_started = true
+        let b = i.read.byte(i.at)
+        i.at += 1
+        if b == '\n' { break }
+        if line.len() < LONGEST { line.push_byte(b) } else { fits = false }
+    }
+    if !fits { return .Some("") }
+    let text = line.into_str() ?? ""
+    .Some(std.text.strip_suffix(text, "\r") ?? text)
+}
+
+priv fn events_text(b: worklog.core.Block) -> str {
+    let out = ""
+    for j in b.events {
+        let detail = worklog.core.excerpt(j.event.detail)
+        out.push(worklog.core.one_line("    ${worklog.core.format_ts(j.event.at)}  ${j.event.source}  $detail"))
+        out.push("\n")
+    }
+    out
+}
+
+/// Stores a decision for every event of the block, also those after midnight.
+priv fn decide_block(b: worklog.core.Block, work: worklog.core.Work, reason: str)
+needs { sql.Db, std.sys.Clock } fails { Fault } {
+    let at = std.sys.Clock.wall()
+    save_decisions(b, work, reason, at) catch { e => fail .Store(worklog.store.Error.of(e)) }
+}
+
+priv fn save_decisions(b: worklog.core.Block, work: worklog.core.Work, reason: str, at: std.time.Timestamp)
+needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx =>
+        for j in b.events { worklog.store.append_decision(tx, j.event.id, work, reason, at)? }
+    }?
+}

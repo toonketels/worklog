@@ -11,6 +11,36 @@ pub enum Fault {
     Usage { message: str }
     Tracker { message: str }
     Io(std.sys.IoError)
+    /// The program that read the output, such as `head`, has ended. That is no mistake.
+    NoReader
+}
+
+priv const BUSY: str = "the database is busy: another worklog may be running. Try again in a moment"
+
+/// What went wrong, in words for the user.
+pub fn Fault.message(f: Fault) -> str {
+    match f {
+        .Config(e) => e.message.clone(),
+        .Store(e) => store_message(e),
+        .Source(e) => "${e.source}: ${e.message}",
+        .Usage(message) => message.clone(),
+        .Tracker(message) => message.clone(),
+        .Io(e) => "can't use ${e.path}: ${e.kind.message()}",
+        .NoReader => "nothing reads the output",
+    }
+}
+
+priv fn store_message(e: worklog.store.Error) -> str {
+    match e {
+        .Newer(found) => "a newer worklog has used the database (version $found); update this one",
+        .Busy => BUSY.clone(),
+        .Db(cause) => match cause {
+            .Busy | .Timeout => BUSY.clone(),
+            .Decode => "the database holds a value that worklog can't read",
+            .Connection => "can't open the database; it must be an SQLite file that you may write to",
+            _ => "the database doesn't work; it may be damaged, or not made by worklog",
+        },
+    }
 }
 
 /// How many events a scan of a source found, stored before or not.
@@ -50,8 +80,7 @@ pub fn missing_paths(sources: Vec<worklog.core.Sources.Info>) -> Vec<(str, str)>
 /// When one of them fails, nothing is stored.
 pub fn run_ingest(c: Config, only: Option<str>, from: worklog.core.Day) -> Vec<SourceCount>
 needs { worklog.core.Sources, worklog.core.Progress, sql.Db, std.sys.Fs } fails { Fault } {
-    let sources = chosen_sources(only)?
-    if sources.any({ s => s.name == GIT_SOURCE }) { c.check_git() catch { e => fail .Config(e) } }
+    let sources = checked_sources(c, only)?
     let matcher = matcher_for(c)?
     let options = worklog.core.Sources.ScanOptions { from, zone: zone_for(c)?, matcher }
     // Scans can be slow, so they all end before the transaction locks the database.
@@ -61,6 +90,14 @@ needs { worklog.core.Sources, worklog.core.Progress, sql.Db, std.sys.Fs } fails 
     }
     save_events(sources, found, options.matcher) catch { e => fail .Store(worklog.store.Error.of(e)) }
     [SourceCount { name: sources[i].name.clone(), scanned: found[i].len() } for i in 0..sources.len()]
+}
+
+/// The sources to read, after a check of their settings.
+priv fn checked_sources(c: Config, only: Option<str>) -> Vec<worklog.core.Sources.Info>
+needs { worklog.core.Sources } fails { Fault } {
+    let sources = chosen_sources(only)?
+    if sources.any({ s => s.name == GIT_SOURCE }) { c.check_git() catch { e => fail .Config(e) } }
+    sources
 }
 
 /// The enabled sources, or the one called `only`.

@@ -423,6 +423,31 @@ test "database lookup order" {
     }
 }
 
+test "~ in --db, WORKLOG_DB and --config is the home folder" {
+    provide { std.sys.Env.Test } {
+        assert (try database_path(.Some(os("~/a.db")), .None)).err() == .Some(Config.Error {
+            message: "--db starts with ~, but HOME is not set to an absolute path",
+        })
+        std.sys.Env.Test.set("HOME", "/home/ada/")
+        assert database_path(.Some(os("~/a.db")), .None)? == "/home/ada/a.db"
+        assert database_path(.Some(os("~//a.db")), .None)? == "/home/ada//a.db"
+        assert database_path(.Some(os("~")), .None)? == "/home/ada/"
+        assert database_path(.Some(os("./~x/a.db")), .None)? == "./~x/a.db"
+        assert config_path(.Some(os("~/a.toml")))?.to_str()? == "/home/ada/a.toml"
+        let odd = std.path.OsPath.from_str("~").join(odd_path().view_of()[1..odd_path().len()])
+        assert config_path(.Some(odd))?.eq_bytes(std.path.OsPath.from_str("/home/ada").join(odd_path().view_of()[1..odd_path().len()]).view_of())
+        assert (try config_path(.Some(os("~other/a.toml")))).err() == .Some(Config.Error {
+            message: "--config is ~other/a.toml, but only ~/ is a home folder",
+        })
+        std.sys.Env.Test.set("WORKLOG_DB", "~/b.db")
+        assert database_path(.None, .None)? == "/home/ada/b.db"
+        std.sys.Env.Test.set("WORKLOG_DB", "~other")
+        assert (try database_path(.None, .None)).err() == .Some(Config.Error {
+            message: "WORKLOG_DB is ~other, but only ~/ is a home folder",
+        })
+    }
+}
+
 test "a database path that isn't UTF-8 is refused by name" {
     provide { std.sys.Env.Test } {
         assert (try database_path(.Some(odd_path()), .None)).err() == .Some(Config.Error {

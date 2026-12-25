@@ -1,0 +1,897 @@
+namespace worklog.cli
+
+// Every test goes through `run`, as main does. Most use files in memory, where the home folder is /home/ada.
+
+priv const PROGRAM_HOME: str = "/home/ada"
+priv const DB: str = "/home/ada/.local/share/worklog/worklog.db"
+priv const CONFIG: str = "/home/ada/.config/worklog/config.toml"
+
+priv const ZSH_SOURCE: str = "[sources.zsh]\n"
+priv const JIRA_LOGIN: str = "site = \"https://example.atlassian.net\"\nemail = \"ada@example.com\"\n"
+
+/// What a run left behind.
+@derive(Eq, Show)
+priv struct Ran {
+    code: u8
+    out: str
+    err: str
+}
+
+priv fn ok(out: str) -> Ran {
+    Ran { code: 0, out: out.clone(), err: "" }
+}
+
+/// A failure that wrote nothing to stdout.
+priv fn refused(message: str) -> Ran {
+    Ran { code: 1, out: "", err: "worklog: $message\n" }
+}
+
+priv fn go_with(words: Vec<str>, input: str) -> Ran
+needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl,
+    std.os.Libc, std.tasks.Tasks, http.Client,
+} {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    std.sys.Stdio.Capture.feed_text(input)
+    let args: Vec<std.bytes.Bytes> = []
+    for word in words {
+        let b = std.bytes.Bytes.new()
+        b.push_str(word)
+        args.push(move b)
+    }
+    let code = run(args)
+    Ran { code, out: std.sys.Stdio.Capture.stdout_text() ?? "?", err: std.sys.Stdio.Capture.stderr_text() ?? "?" }
+}
+
+/// Runs a command line. Its words have no spaces in them.
+priv fn go(line: str) -> Ran
+needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl,
+    std.os.Libc, std.tasks.Tasks, http.Client,
+} {
+    go_with(line.split(" "), "")
+}
+
+/// A home folder on 2026-05-20 at 12:00 in UTC, without a config.
+priv fn at_home()
+needs { std.sys.Fs, std.sys.Env.TestControl, std.sys.Clock.TestControl } fails { std.sys.IoError } {
+    std.sys.Clock.Test.advance(std.time.Duration { ns: 1_779_278_400_000_000_000 })
+    make_home()?
+}
+
+priv fn make_home() needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    std.sys.Env.Test.set("HOME", PROGRAM_HOME)
+    std.sys.Env.Test.set("TZ", "Etc/UTC")
+    std.sys.Fs.make_dir_all(PROGRAM_HOME)?
+    add_zone("Etc/UTC")?
+}
+
+/// Writes the config, with `sources` as they are and `jira` below the project keys.
+priv fn configure(sources: str, jira: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$PROGRAM_HOME/.config/worklog")?
+    let text = "timezone = \"Etc/UTC\"\nstart_date = \"2026-05-01\"\n$sources[tracker.jira]\nproject_keys = [\"PROJ\", \"OPS\"]\n$jira"
+    std.sys.write_text(CONFIG, text)?
+}
+
+/// Adds a command to the zsh history.
+priv fn type_command(at: str, command: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = "$PROGRAM_HOME/.zsh_history"
+    let before = std.sys.Fs.read_text(path) ?? ""
+    std.sys.write_text(path, "$before: ${instant(at)?.ns / 1_000_000_000}:0;$command\n")?
+}
+
+/// Stores commits in the database, each a time and a subject.
+priv fn commit_all(commits: Vec<(str, str)>) needs { std.sys.Fs }
+fails { sql.Error, worklog.store.Error, std.Malformed, worklog.core.TicketMatcher.Error } {
+    provide { sql.sqlite.Open(DB, .{}) } {
+        worklog.store.migrate()?
+        for pair in commits { store("git", [commit_at("c${pair.0}", pair.0, "alpha", pair.1)?])? }
+    }
+}
+
+/// The rows of `decisions` as `ticket reason`, in the order they were made.
+priv fn journal() -> Vec<str> needs { std.sys.Fs } fails { sql.Error } {
+    provide { sql.sqlite.Open(DB, .{}) } {
+        sql.column<str>(sql"SELECT event_id || ' ' || coalesce(ticket, '-') || ' ' || reason FROM decisions ORDER BY id")?
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+/// A computer in memory, except for its HTTP client.
+priv bundle Desk = {
+    std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Stdio.Capture, std.os.Libc,
+    std.tasks.PoolTasks,
+}
+
+// Without the database.
+
+test "without words it shows the overview" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let shown = go_with([], "")
+        assert shown == ok(worklog.core.plain(overview()))
+        assert go("help") == shown
+    }
+}
+
+test "help shows a page for every command and topic" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        assert go("help resolve").out.starts_with("worklog resolve — ")
+        assert go("help db path").out.starts_with("worklog db path — ")
+        assert go("help db") == go("help db path")
+        for topic in TOPICS { assert go("help $topic") == ok(page_of(topic)) }
+    }
+}
+
+/// The page as the program shows it.
+priv fn page_of(topic: str) -> str {
+    match help_topic(topic, parser()) {
+        .Some(lines) => worklog.core.plain(lines),
+        .None => "",
+    }
+}
+
+test "an unknown topic fails and lists the topics" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for topic in ["nope", "db foo", "db path json", "json"] {
+            let r = go("help $topic")
+            assert (r.code, r.out) == (1, "")
+            assert r.err.starts_with("worklog: unknown help topic '$topic' (try: init, update, ")
+            for t in TOPICS { assert r.err.contains(t) }
+        }
+    }
+}
+
+test "completion prints a script for each shell" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        // The first line makes zsh load it from a file called _worklog.
+        assert go("completion zsh").out.starts_with("#compdef worklog\n")
+        assert go("completion bash").out.contains("complete -F")
+        assert go("completion fish").out.contains("complete -c 'worklog'")
+        for shell in ["zsh", "bash", "fish"] {
+            let r = go("completion $shell")
+            assert (r.code, r.err) == (0, "")
+            for doc in commands() { assert r.out.contains(doc.name.split(" ")[0]) }
+        }
+        let bad = go("completion tcsh")
+        assert bad.code == 2 && bad.out == "" && bad.err.contains("zsh")
+        assert go("completion").code == 2
+    }
+}
+
+test "the version is in one place" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        assert go("--version") == go("-V")
+        assert go("--version").out.trim().ends_with(VERSION)
+    }
+}
+
+test "a usage error is on stderr and has its own status" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        for line in ["db foo", "nope", "report --nope"] {
+            let r = go(line)
+            assert (r.code, r.out) == (2, "")
+            assert r.err.starts_with("error: ")
+        }
+    }
+}
+
+test "init, and then a report without events" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        let r = go("init")
+        assert (r.code, r.err) == (0, "")
+        assert r.out.starts_with("wrote $CONFIG\n")
+        assert go("report --csv") == ok("day,ticket,status,hours\n")
+        assert go("init") == refused("$CONFIG already exists; `worklog init` never overwrites it")
+    }
+}
+
+test "init writes to the path of --config and never replaces a file" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        assert go("init --config /home/ada/mine.toml").code == 0
+        assert exists("/home/ada/mine.toml") && !exists(CONFIG)
+        assert go("--config /home/ada/mine.toml report --csv").code == 0
+        std.sys.write_text("/home/ada/mine.toml", "mine")?
+        assert go("init --config /home/ada/mine.toml").code == 1
+        assert std.sys.Fs.read_text("/home/ada/mine.toml")? == "mine"
+    }
+}
+
+test "without a config only the commands that need one fail" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        for line in ["update", "ingest", "attribute", "compute", "resolve", "jira-sync", "report", "label", "explain 2026-05-04"] {
+            assert go(line) == refused("there is no config at $CONFIG; run `worklog init` to write one")
+        }
+        for line in ["help", "completion bash", "db path"] { assert go(line).code == 0 }
+        assert !exists("/home/ada/.local")
+    }
+}
+
+test "db path follows the order of the help and creates nothing" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        assert go("db path") == ok("$DB\n")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/data")
+        assert go("db path") == ok("/data/worklog/worklog.db\n")
+        configure("database = \"~/mine.db\"\n", "")?
+        assert go("db path") == ok("/home/ada/mine.db\n")
+        std.sys.Env.Test.set("WORKLOG_DB", "/env/x.db")
+        assert go("db path") == ok("/env/x.db\n")
+        for line in ["db path --db /flag/x.db", "db --db /flag/x.db path", "--db /flag/x.db db path"] {
+            assert go(line) == ok("/flag/x.db\n")
+        }
+        for folder in ["/data", "/env", "/flag", "/home/ada/mine.db", "/home/ada/.local"] { assert !exists(folder) }
+        // A path that the user gives must be right.
+        assert go("db path --config /none.toml").err.contains("/none.toml")
+    }
+}
+
+test "~ in a path that the user gives is the home folder" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        assert go("db path --db ~/x.db") == ok("/home/ada/x.db\n")
+        std.sys.Env.Test.set("WORKLOG_DB", "~/env.db")
+        assert go("db path") == ok("/home/ada/env.db\n")
+        assert go("init --config ~/mine.toml").code == 0
+        assert exists("/home/ada/mine.toml")
+        assert go("report --csv --config ~/mine.toml") == ok("day,ticket,status,hours\n")
+        assert exists("/home/ada/env.db") && !exists("~")
+        assert go("db path --db ~other/x.db") == refused("--db is ~other/x.db, but only ~/ is a home folder")
+    }
+}
+
+// The arguments.
+
+test "wrong arguments fail before the database is created" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure(ZSH_SOURCE, "")?
+        let cases = [
+            ("report --from garbage", "invalid date 'garbage' (expected YYYY-MM-DD)"),
+            ("report --to 2026-02-30", "invalid date '2026-02-30' (expected YYYY-MM-DD)"),
+            ("resolve --from 1-1-2026", "invalid date '1-1-2026' (expected YYYY-MM-DD)"),
+            ("ingest --from x", "invalid date 'x' (expected YYYY-MM-DD)"),
+            ("update --from x", "invalid date 'x' (expected YYYY-MM-DD)"),
+            ("explain not-a-date", "invalid date 'not-a-date' (expected YYYY-MM-DD)"),
+            ("report --from 2026-05-10 --to 2026-05-09", "the last day, 2026-05-09, is before the first, 2026-05-10"),
+            ("resolve --from 2026-05-21", "the last day, 2026-05-20, is before the first, 2026-05-21"),
+            ("report --totals --by-day", "choose one of --totals or --by-day"),
+            ("ingest --source nope", "unknown source: nope"),
+            ("ingest --source git", "source git is not in the config"),
+            ("label add PROJ-1", LABEL_USAGE),
+            ("label nope PROJ-1 a=b", LABEL_USAGE),
+            ("label add PROJ-1 good=v nope", "expected key=value, got 'nope'"),
+            ("label add PROJ-1 good=v nope=", "expected key=value, got 'nope='"),
+            ("label rm PROJ-1 good nope=", "expected a value after =, got 'nope='"),
+            ("label add PROJ-1 a_b=v", "bad label key 'a_b' (use [a-z0-9-])"),
+            ("label rm PROJ-1 é", "bad label key 'é' (use [a-z0-9-])"),
+            ("label add PROJ-1 =v", "bad label key '' (use [a-z0-9-])"),
+            ("label add PROJ-1 Story=v", "'story' is a reserved key"),
+        ]
+        for (line, message) in cases { assert go(line) == refused(message) }
+        assert !exists("/home/ada/.local")
+    }
+}
+
+// The commands on a database.
+
+test "an empty database has no hours" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        assert go("compute") == ok("0 intervals materialized\n")
+        assert go("compute --db /other/x.db") == ok("0 intervals materialized\n")
+        assert exists("/other/x.db")
+        assert go("attribute") == ok("0 auto attributions written\n")
+        assert go("explain 2026-05-04") == ok("no data for 2026-05-04\n")
+        assert go("explain 2026-05-04 --full") == ok("no data for 2026-05-04\n")
+        assert go("resolve") == ok("queue empty — nothing to resolve\n")
+        assert go("report --totals --csv") == ok("ticket,status,hours,percent\n,total,0.0,0\n")
+        assert go("label") == ok("")
+        assert go("report --filter colour=green --exclude size=large --csv") == ok("day,ticket,status,hours\n")
+    }
+}
+
+test "ingest tells what each source had, warns about a missing path and carries on" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("[sources.git]\nroots = [\"~/code\"]\nauthor = \"Ada\"\n[sources.claude]\n$ZSH_SOURCE", "")?
+        type_command("2026-04-30T23:59:59Z", "ls")?
+        type_command("2026-05-04T09:00:00Z", "ls")?
+        type_command("2026-05-05T09:00:00Z", "ls")?
+        let warnings = "warning: git path missing: /home/ada/code\nwarning: claude path missing: /home/ada/.claude/projects\n"
+        assert go("ingest") == Ran {
+            code: 0, out: "git: 0 events scanned\nclaude: 0 events scanned\nzsh: 2 events scanned\n", err: warnings.clone(),
+        }
+        assert go("ingest --source zsh --from 2026-05-05") == ok("zsh: 1 events scanned\n")
+        assert go("update") == Ran {
+            code: 0,
+            out: "git: 0 events scanned\nclaude: 0 events scanned\nzsh: 2 events scanned\n0 auto attributions written\n",
+            err: warnings.clone(),
+        }
+        assert go("update --from 2026-05-05").out.contains("zsh: 1 events scanned\n")
+    }
+}
+
+test "git settings are checked before a scan" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("[sources.git]\nroots = [\"<your-code-folder>\"]\nauthor = \"Ada\"\n", "")?
+        for line in ["ingest", "update", "ingest --source git"] {
+            assert go(line) == refused("config.toml: sources.git.roots still has a placeholder; fill it in")
+        }
+        assert !exists("/home/ada/.local")
+    }
+}
+
+test "attribute decides about new events, and with --all again about every one" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        commit_all([("2026-05-04T09:00:00Z", "PROJ-1: x"), ("2026-05-04T10:00:00Z", "plain")])?
+        assert go("attribute") == ok("2 auto attributions written\n")
+        assert go("attribute") == ok("0 auto attributions written\n")
+        assert go("attribute --all") == ok("2 auto attributions written\n")
+    }
+}
+
+test "report works out the intervals first" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        commit_all([("2026-05-04T09:00:00Z", "PROJ-1: x")])?
+        assert go("attribute").code == 0
+        assert go("report --csv") == ok("day,ticket,status,hours\n2026-05-04,PROJ-1,ticket,0.3\n2026-05-04,,total,0.3\n")
+        commit_all([("2026-05-04T10:00:00Z", "PROJ-1: y")])?
+        assert go("attribute").code == 0
+        assert go("report --csv").out.contains("2026-05-04,PROJ-1,ticket,1.3\n")
+        commit_all([("2026-05-04T10:30:00Z", "PROJ-1: z")])?
+        assert go("attribute").code == 0
+        assert go("explain 2026-05-04").out.contains("1.8")
+    }
+}
+
+test "a range goes from start_date to today, and has both its days" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        commit_all([
+            ("2026-04-30T12:00:00Z", "PROJ-1: x"), ("2026-05-01T12:00:00Z", "PROJ-1: x"),
+            ("2026-05-04T12:00:00Z", "PROJ-1: x"), ("2026-05-20T11:00:00Z", "PROJ-1: x"),
+            ("2026-05-21T12:00:00Z", "PROJ-1: x"),
+        ])?
+        assert days_of(go("report --csv --by-day")) == ["2026-05-01", "2026-05-04", "2026-05-20"]
+        assert days_of(go("report --csv --by-day --from 2026-04-30 --to 2026-05-04")) == ["2026-04-30", "2026-05-01", "2026-05-04"]
+        assert days_of(go("report --csv --by-day --from 2026-05-04 --to 2026-05-04")) == ["2026-05-04"]
+        assert go("resolve").out.starts_with("[1/3] 2026-05-01 ")
+        assert go("resolve --from 2026-05-04 --to 2026-05-04").out.starts_with("[1/1] 2026-05-04 ")
+    }
+}
+
+/// The days in a report, each once.
+priv fn days_of(r: Ran) -> Vec<str> {
+    let days = [line[0..10].clone() for line in r.out.lines() if line.starts_with("2026")]
+    days.dedup()
+    days
+}
+
+test "report groups by a label in use, and names the keys when there is no such label" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        assert go("report --group-by team") == refused("unknown group-by: team (use 'story' or a label key: )")
+        assert go("label add PROJ-1 colour=green area=search").code == 0
+        assert go("report --group-by team") == refused("unknown group-by: team (use 'story' or a label key: area, colour)")
+        commit_all([("2026-05-04T09:00:00Z", "PROJ-1: x")])?
+        assert go("attribute").code == 0
+        assert go("report --group-by colour --csv").out.contains("green,label,0.3")
+        assert go("report --group-by story --csv").out.contains("PROJ-1")
+    }
+}
+
+test "explain takes a ticket in any form" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        commit_all([("2026-05-04T09:00:00Z", "PROJ-8: x"), ("2026-05-04T15:00:00Z", "PROJ-9: other work")])?
+        assert go("attribute").code == 0
+        let r = go("explain 2026-05-04 --ticket PROJ-8")
+        assert r.code == 0 && r.out.contains("PROJ-8: x") && !r.out.contains("other work")
+        assert go("explain 2026-05-04 --ticket proj_8") == r
+        assert go("explain --ticket proj_8 2026-05-04") == r
+    }
+}
+
+test "labels are set, replaced, listed and removed under the ticket's own form" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        assert go("label add proj_1 Colour=green --db $DB area=search") == ok("labelled PROJ-1\n")
+        assert go("label --db $DB add OPS-2 area=a=b") == ok("labelled OPS-2\n")
+        assert go("label") == ok("OPS-2  area=a=b\nPROJ-1  area=search colour=green\n")
+        assert go("label add PROJ-1 colour=blue").code == 0
+        assert go("label") == ok("OPS-2  area=a=b\nPROJ-1  area=search colour=blue\n")
+        assert go("label rm proj-1 colour=green") == ok("updated PROJ-1\n")
+        assert go("label").out.contains("colour=blue")
+        assert go("label rm proj_1 colour=blue AREA") == ok("updated PROJ-1\n")
+        assert go("label") == ok("OPS-2  area=a=b\n")
+    }
+}
+
+test "what label says has no control characters or line breaks" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        let odd = "a\u{1b}[2J\u{2028}b\nc"
+        assert go_with(["label", "add", odd.clone(), "area=x\u{2029}y"], "") == ok("labelled A [2J B C\n")
+        assert go("label") == ok("A [2J B C  area=x y\n")
+        assert go_with(["label", "rm", odd, "area"], "") == ok("updated A [2J B C\n")
+    }
+}
+
+test "CSV has the exact labels, except in a terminal" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        commit_all([("2026-05-04T09:00:00Z", "PROJ-1: x")])?
+        assert go("attribute").code == 0
+        assert go_with(["label", "add", "PROJ-1", "area=a\u{1b}[2J\nb"], "").code == 0
+        let line = "report --totals --group-by area --csv"
+        assert go(line).out.contains("\n\"a\u{1b}[2J\nb\",label,0.3,100\n")
+        std.sys.Stdio.Capture.set_tty(true)
+        assert go(line).out.contains("\n\"a [2J b\",label,0.3,100\n")
+    }
+}
+
+// resolve
+
+test "a session of resolve writes a row for each event of the answered blocks" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        // Three blocks, the longest first. The first one goes on after midnight.
+        commit_all([
+            ("2026-05-04T23:00:00Z", "late work"), ("2026-05-04T23:50:00Z", "y"), ("2026-05-05T00:40:00Z", "z"),
+            ("2026-05-06T09:00:00Z", "a"), ("2026-05-06T09:30:00Z", "b"),
+            ("2026-05-07T09:00:00Z", "c"),
+        ])?
+        let r = go_with(["resolve"], "PROJ-1 pairing\n?\nn\nq\n")
+        assert (r.code, r.err) == (0, "")
+        assert r.out == """
+[1/3] 2026-05-04  22:45–00:40 · 1.9h · 3 events (3 git @ alpha)
+  sample: late work
+  > [2/3] 2026-05-06  08:45–09:30 · 0.8h · 2 events (2 git @ alpha)
+  sample: a
+  >     2026-05-06T09:00:00.000Z  git  a
+    2026-05-06T09:30:00.000Z  git  b
+  > [3/3] 2026-05-07  08:45–09:00 · 0.3h · 1 events (1 git @ alpha)
+  sample: c
+  > resolve done — run `worklog report` to see the hours with your answers
+
+""".trim_start()
+        assert journal()? == ["1 PROJ-1 pairing", "2 PROJ-1 pairing", "3 PROJ-1 pairing", "4 - resolved:block", "5 - resolved:block"]
+        // It had stored the intervals before the first question.
+        provide { sql.sqlite.Open(DB, .{}) } { assert intervals_of_year()?.len() > 0 }
+        // Answered blocks don't come back.
+        assert go("resolve").out.starts_with("[1/1] 2026-05-07 ")
+        assert go("report --csv --totals").out.contains("PROJ-1,ticket,1.9,")
+    }
+}
+
+test "s, ? and an unknown answer store nothing, and the end of the input is q" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        commit_all([("2026-05-06T09:00:00Z", "a"), ("2026-05-07T09:00:00Z", "b")])?
+        let r = go_with(["resolve"], "nonsense\n?\ns\n")
+        assert r.code == 0
+        assert r.out.contains("  answers: PROJ-12 [reason] | n | s | ? | q\n")
+        assert r.out.contains("[2/2]") && r.out.ends_with("  > \nresolve done — run `worklog report` to see the hours with your answers\n")
+        assert journal()? == []
+        assert go_with(["resolve"], "ops_3\n").code == 0
+        assert journal()? == ["1 OPS-3 resolved:block"]
+    }
+}
+
+test "a line that is too long is no answer, and the next one counts" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        commit_all([("2026-05-06T09:00:00Z", "a")])?
+        let long = "PROJ-1 ${std.text.repeat("x", 1_100_000)}"
+        let hint = "  answers: PROJ-12 [reason] | n | s | ? | q\n"
+        let stopped = go_with(["resolve"], "$long\nq\n")
+        assert stopped.code == 0 && stopped.out.contains("  > $hint  > resolve done")
+        // Without a line break it is the end of the input.
+        let ended = go_with(["resolve"], long)
+        assert ended.code == 0 && ended.out.contains("  > $hint  > \nresolve done")
+        assert journal()? == []
+        assert go_with(["resolve"], "$long\r\nPROJ-2 y\r\n").code == 0
+        assert journal()? == ["1 PROJ-2 y"]
+    }
+}
+
+/// Standard input that breaks where it would end.
+priv layer TornInput: std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Stdio.read_in(mut into)?
+        if n == 0 { fail std.sys.io(.Other { code: std.os.EIO }, "<stdin>") }
+        n
+    }
+    ..
+}
+
+test "an answer is stored before the next question" {
+    provide { Desk, TornInput, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        commit_all([("2026-05-06T09:00:00Z", "a"), ("2026-05-07T09:00:00Z", "b")])?
+        let r = go_with(["resolve"], "PROJ-1 x\n")
+        assert r.code == 1 && r.out.contains("[2/2]")
+        assert r.err.starts_with("worklog: can't use <stdin>: ")
+        assert journal()? == ["1 PROJ-1 x"]
+    }
+}
+
+test "resolve suggests the ticket of the day and shows no control characters" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        commit_all([("2026-05-06T09:00:00Z", "PROJ-4: x"), ("2026-05-06T15:00:00Z", "a\u{1b}[2Jb")])?
+        provide { sql.sqlite.Open(DB, .{}) } { decide(1, .Ticket("PROJ-4"))? }
+        let r = go_with(["resolve"], "?\nq\n")
+        assert r.out.contains("  suggestion: PROJ-4 (most-active ticket that day)\n")
+        assert r.out.contains("  sample: a [2Jb\n") && !r.out.contains("\u{1b}")
+    }
+}
+
+// jira-sync
+
+/// Runs the token command, and nothing else. Each run is a line in `/ran`.
+priv layer TokenCommand: std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        note("/ran", "${cmd.program} ${std.text.join(cmd.args, " ")}")
+        std.sys.Output { status: .Code(0), stdout: "from-command\n", stderr: "" }
+    }
+    ..
+}
+
+priv const TOKEN_SETTING: str = "token_command = [\"get-token\", \"jira\"]\n"
+
+priv fn answer(key: str) -> str {
+    "{\"key\":\"$key\",\"fields\":{\"summary\":\"A story\",\"issuetype\":{\"name\":\"Story\"},\"status\":{\"name\":\"Done\"}}}"
+}
+
+priv fn on_ticket(key: str, status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on_get("/rest/api/3/issue/$key", status, body)
+}
+
+/// The logins that Jira was sent, without repeats.
+priv fn logins() -> Vec<str> needs { http.ClientStubCtrl } {
+    let all = [request.headers.get("Authorization") ?? "" for request in http.ClientStubCtrl.requests()]
+    all.dedup()
+    all
+}
+
+test "jira-sync takes the token from the environment, else from the command, and no other command asks" {
+    provide { Desk, TokenCommand, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "$JIRA_LOGIN$TOKEN_SETTING")?
+        commit_all([("2026-05-04T09:00:00Z", "PROJ-1: x"), ("2026-05-05T09:00:00Z", "PROJ-2: x")])?
+        on_ticket("PROJ-1", 200, answer("PROJ-1"))
+        on_ticket("PROJ-2", 404, "")
+        for line in ["update", "attribute", "compute", "resolve", "report", "label", "explain 2026-05-04", "db path", "help"] {
+            assert go(line).code == 0
+        }
+        assert noted("/ran") == "" && http.ClientStubCtrl.request_count() == 0
+
+        assert go("jira-sync") == ok("synced 1 tickets, 1 recorded missing\n")
+        assert noted("/ran") == "get-token jira\n"
+        assert logins() == ["Basic ${std.enc.base64_str("ada@example.com:from-command", .Standard)}"]
+        assert go("report").out.contains("A story")
+
+        http.ClientStubCtrl.clear_requests()
+        std.sys.Env.Test.set("JIRA_API_TOKEN", "from-env")
+        assert go("jira-sync") == ok("synced 1 tickets, 0 recorded missing\n")
+        assert go("jira-sync --refresh") == ok("synced 1 tickets, 1 recorded missing\n")
+        assert noted("/ran") == "get-token jira\n"
+        assert logins() == ["Basic ${std.enc.base64_str("ada@example.com:from-env", .Standard)}"]
+    }
+}
+
+test "jira-sync names tickets whose key can't be Jira's" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", JIRA_LOGIN)?
+        std.sys.Env.Test.set("JIRA_API_TOKEN", "x")
+        commit_all([("2026-05-04T09:00:00Z", "a"), ("2026-05-05T09:00:00Z", "b"), ("2026-05-06T09:00:00Z", "c")])?
+        provide { sql.sqlite.Open(DB, .{}) } {
+            decide(1, .Ticket("meetings"))?
+            decide(2, .Ticket("admin"))?
+            decide(3, .Ticket("admin"))?
+        }
+        assert go("jira-sync") == ok("synced 0 tickets, 0 recorded missing\nskipped 2 assigned by hand whose key isn't valid: admin, meetings\n")
+    }
+}
+
+test "jira-sync without a login or an answer fails" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        assert go("jira-sync") == refused("config.toml: tracker.jira.site must be set for jira-sync")
+        configure("", JIRA_LOGIN)?
+        assert go("jira-sync") == refused("there is no Jira token: set JIRA_API_TOKEN, or tracker.jira.token_command in the config")
+        assert !exists("/home/ada/.local")
+        std.sys.Env.Test.set("JIRA_API_TOKEN", "s3cret")
+        commit_all([("2026-05-04T09:00:00Z", "PROJ-1: x"), ("2026-05-04T09:00:01Z", "PROJ-2: x")])?
+        assert go("attribute").code == 0
+        on_ticket("PROJ-1", 200, answer("PROJ-1"))
+        on_ticket("PROJ-2", 401, "")
+        assert go("jira-sync") == refused("Jira refused the login: check tracker.jira.email and the token")
+        // What came before the failure stays.
+        assert go("report").out.contains("A story")
+    }
+}
+
+// The terminal.
+
+test "colours are for a terminal, and never for CSV" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        commit_all([("2026-05-04T09:00:00Z", "PROJ-1: x")])?
+        assert go("attribute").code == 0
+        std.sys.Env.Test.set("TERM", "xterm")
+        for line in ["help", "report", "explain 2026-05-04"] {
+            std.sys.Stdio.Capture.set_tty(false)
+            let plain = go(line)
+            assert !plain.out.contains("\u{1b}")
+            std.sys.Stdio.Capture.set_tty(true)
+            assert go(line).out.contains("\u{1b}[")
+            assert go("$line --no-color") == plain
+        }
+        assert !go("report --csv").out.contains("\u{1b}")
+    }
+}
+
+/// A git that takes 400 ms, and then finds nothing or can't be run.
+priv layer SlowGit(works: bool): std.sys.Process needs { std.sys.Process, std.sys.Clock } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Clock.sleep(std.time.millis(400))
+        if !works { fail std.sys.io(.NotFound, cmd.program) }
+        std.sys.Output { status: .Code(0), stdout: "", stderr: "" }
+    }
+    ..
+}
+
+/// Runs `update` in a terminal with a repository.
+priv fn update_in_terminal(line: str) -> Ran
+needs {
+    std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Clock, std.sys.Stdio,
+    std.sys.Stdio.CaptureControl, std.os.Libc, std.tasks.Tasks, http.Client,
+} fails { std.sys.IoError } {
+    make_home()?
+    configure("[sources.git]\nroots = [\"~/code\"]\nauthor = \"Ada\"\n", "")?
+    std.sys.Fs.make_dir_all("$PROGRAM_HOME/code/alpha/.git")?
+    std.sys.Env.Test.set("TERM", "xterm")
+    std.sys.Stdio.Capture.set_tty(true)
+    go(line)
+}
+
+test "slow work shows a status line, which is gone at the end" {
+    provide {
+        std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, SlowGit(true), std.sys.Clock.Live, std.sys.Stdio.Capture,
+        std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let r = update_in_terminal("update --no-color")?
+        assert (r.code, r.out) == (0, "git: 0 events scanned\n0 auto attributions written\n")
+        assert r.err.starts_with("\r⠋ updating   git ·   saving ·   rules ·")
+        assert r.err.ends_with(CLEAR)
+    }
+}
+
+test "a command that fails clears its status line before it tells why" {
+    provide {
+        std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, SlowGit(false), std.sys.Clock.Live, std.sys.Stdio.Capture,
+        std.os.Libc, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        for line in ["ingest", "update"] {
+            let r = update_in_terminal(line)?
+            assert (r.code, r.out) == (1, "")
+            assert r.err.contains("⠋")
+            assert r.err.ends_with("${CLEAR}worklog: git: can't run git: No such file or directory; is it installed?\n")
+        }
+    }
+}
+
+test "a reader that has gone is no error" {
+    provide { Desk, NoReader, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        commit_all([("2026-05-04T09:00:00Z", "x")])?
+        for line in ["report", "report --csv", "help", "completion zsh", "db path", "resolve", "explain 2026-05-04", "--version"] {
+            assert go(line) == ok("")
+        }
+        assert journal()? == []
+    }
+}
+
+/// Standard output that nobody reads.
+priv layer NoReader: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io(.BrokenPipe, "<stdout>")
+    }
+    ..
+}
+
+test "Blood's own broken pipe ends a report silently" {
+    provide {
+        std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test, std.sys.Stdio.BrokenPipe, std.os.Libc,
+        std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        at_home()?
+        configure("", "")?
+        assert run([std.bytes.Bytes.from_vec(std.bytes.of_str("report"))]) == 0
+    }
+}
+
+// The database file.
+
+test "a database that can't be used is told in words" {
+    provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("", "")?
+        std.sys.write_text("/home/ada/text.db", "This is a text, and no database at all.\n")?
+        let r = go("report --db /home/ada/text.db")
+        assert (r.code, r.out) == (1, "") && r.err.starts_with("worklog: ") && r.err.contains("database")
+        assert std.sys.Fs.read_text("/home/ada/text.db")? == "This is a text, and no database at all.\n"
+
+        assert go("compute").code == 0
+        provide { sql.sqlite.Open(DB, .{}) } { sql.exec_script("PRAGMA user_version = 99")? }
+        assert go("report") == refused("a newer worklog has used the database (version 99); update this one")
+
+        std.sys.write_text("/home/ada/file", "x")?
+        assert go("report --db /home/ada/file/x.db").code == 1
+    }
+}
+
+test "only a regular file can be the database" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Stdio.Capture, std.os.Libc,
+        std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let t = std.r#test.TempDir.with_prefix("program")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let link = t.join("link")?
+        std.sys.Fs.symlink("/dev/null", link)?
+        for path in [t.path().clone(), "/dev/null", link] {
+            assert go_with(on_disk(t.path(), "compute", path)?, "") == refused("can't use $path as the database: it isn't a regular file")
+        }
+    }
+}
+
+/// Files that all get the number of standard output.
+priv layer LowNumbers: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(_path: std.path.OsPath, _how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        std.os.from_raw(1)
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let _ = std.os.into_raw(move fd)
+    }
+    ..
+}
+
+test "a database file never has the number of a standard stream" {
+    provide { std.sys.MemFs, LowNumbers, DatabaseFiles(0o600) } {
+        for path in ["/x.db", "/x.db-wal"] {
+            assert (try open_and_close(path)).err() == .Some(std.sys.io(.Other { code: std.os.EBADF }, path))
+        }
+    }
+}
+
+priv fn open_and_close(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.close(std.sys.Fs.open(path, .ReadWrite)?)?
+}
+
+test "both kinds of busy have the same text" {
+    let busy = Fault.Store(.Busy).message()
+    assert busy.contains("busy") && busy.contains("another worklog") && busy.contains("ry again")
+    assert Fault.Store(worklog.store.Error.of(sql.Error.Busy)).message() == busy
+    assert Fault.Store(.Db(.Busy)).message() == busy
+}
+
+/// Notes the modes of the files beside the database while the program waits for an answer.
+priv layer ModesAtQuestion(db: str, log: str): std.sys.Stdio needs { std.sys.Stdio, std.sys.Fs } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        for end in ["", "-wal", "-shm"] {
+            if (try mode_of("$db$end")) is .Ok(mode) { note(log, "db$end $mode") }
+        }
+        std.sys.Stdio.read_in(mut into)?
+    }
+    ..
+}
+
+/// The permission bits of a file or folder, in octal.
+priv fn mode_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bits = std.sys.Fs.stat_follow_os(os(path))?.mode & 0o777
+    "${bits / 64}${bits / 8 % 8}${bits % 8}"
+}
+
+/// Writes a config to the folder and returns the words of a command that uses it and the database at `db`.
+priv fn on_disk(folder: str, command: str, db: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = "timezone = \"Etc/UTC\"\nstart_date = \"2026-05-01\"\n[tracker.jira]\nproject_keys = [\"PROJ\"]\n"
+    std.sys.write_text("$folder/config.toml", text)?
+    [command.clone(), "--config", "$folder/config.toml", "--db", db.clone()]
+}
+
+test "only the owner can read a new database and its folder, and the files beside it are as private as it is" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Stdio.Capture, std.os.Libc,
+        std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let t = std.r#test.TempDir.with_prefix("program")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let folder = t.path().clone()
+        // An existing file keeps its mode.
+        let existing = "$folder/existing.db"
+        std.sys.Fs.close(std.sys.Fs.open_mode_os(os(existing), .CreateNew, 0o640)?)?
+        for (db, mode) in [("$folder/new/data/x.db", "600"), (existing, "640")] {
+            assert go_with(on_disk(folder, "compute", db)?, "").code == 0
+            assert mode_of(db)? == mode
+            provide { sql.sqlite.Open(db, .{}) } { store("git", [commit_at("a", "2026-05-04T09:00:00Z", "alpha", "x")?])? }
+            provide { ModesAtQuestion(db, "$db.log") } {
+                assert go_with(on_disk(folder, "resolve", db)?, "q\n").code == 0
+            }
+            let log = noted("$db.log")
+            assert log.contains("db $mode\n") && log.contains("db-wal $mode\n") && log.contains("db-shm $mode\n")
+            for line in log.lines() { assert line.ends_with(" $mode") }
+        }
+        assert (mode_of("$folder/new")?, mode_of("$folder/new/data")?) == ("700", "700")
+    }
+}
+
+test "a database that another program is writing to is busy" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Stdio.Capture, std.os.Libc,
+        std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let t = std.r#test.TempDir.with_prefix("program")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let words = on_disk(t.path(), "compute", t.join("x.db")?)?
+        assert go_with(words, "").code == 0
+        provide { sql.sqlite.Open(words[4], .{}) } {
+            let tx = sql.Db.begin(.Immediate)?
+            assert go_with(words, "") == refused(BUSY)
+            sql.Db.rollback(tx)?
+        }
+        assert go_with(words, "").code == 0
+    }
+}
+
+test "the status line starts with the steps of the command" {
+    let git = worklog.integrations.GitConfig { roots: ["/code"], author: "Ada", max_depth: 1 }
+    let zsh = worklog.integrations.ZshConfig { history: "/history" }
+    provide {
+        std.sys.MemFs, std.sys.Process.Test, worklog.core.Progress.Null,
+        worklog.core.Sources.BuiltIn(.Some(git), .None, .Some(zsh)),
+    } {
+        let start = day("2026-05-01")?
+        let range = Range { from: start, to: start }
+        let all: Job = .Ingest { source: .None, from: start }
+        let one_source: Job = .Ingest { source: .Some("zsh"), from: start }
+        let reporting: Job = .Report { range, options: worklog.core.ReportOptions {} }
+        assert all.steps()? == ["git", "zsh", "saving"]
+        assert one_source.steps()? == ["zsh", "saving"]
+        assert Job.Update(start).steps()? == ["git", "zsh", "saving", "rules"]
+        assert Job.Attribute(.All).steps()? == ["rules", "saving"]
+        assert Job.JiraSync(.All).steps()? == ["tickets", "parents"]
+        for job in [Job.Compute, Job.Resolve(range), reporting] { assert job.steps()? == ["events", "blocks", "saving"] }
+    }
+}

@@ -280,7 +280,7 @@ test "the real client doesn't follow a redirect either" {
                 stop.store(1, .Release)
                 let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server)
             }
-            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+            provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
                 assert ask(site, auth(), "PROJ-1") == failed("Jira answered 302 for PROJ-1")
             }
             assert seen.load(.Acquire) == 1

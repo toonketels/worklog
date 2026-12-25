@@ -1,5 +1,8 @@
 namespace worklog.cli
 
+/// What `--version` prints.
+priv const VERSION: str = "0.1.0"
+
 // The first line of each doc comment is what the parser's own help and the pages of help.blood show.
 
 /// Hours per ticket, worked out from the traces your work leaves
@@ -73,7 +76,7 @@ pub enum Cli {
         /// Make one row per story, or per value of this label key
         @cli.Command(value_name: "story|KEY", complete: "story")
         group_by: Option<str>
-        /// Print CSV
+        /// Print CSV (control characters only when piped)
         csv: bool
         /// One line per day; not together with --totals
         by_day: bool

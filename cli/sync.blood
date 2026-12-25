@@ -26,6 +26,17 @@ needs { sql.Db, worklog.core.Tracker, worklog.core.Progress, std.sys.Clock } fai
     (tally.synced, tally.missing)
 }
 
+/// The keys that events are for and that no tracker can have, sorted. `sync_tickets` leaves them out.
+pub fn unusable_keys() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let keys: Vec<str> = []
+    worklog.store.current_attributions()?.for_each { _, a =>
+        if a.work is .Ticket(key) && !worklog.core.is_ticket(key) { keys.push(key.clone()) }
+    }
+    keys.sort()
+    keys.dedup()
+    keys
+}
+
 /// The tickets that events are for, sorted.
 priv fn tickets_to_ask(scope: worklog.core.Scope) -> Vec<str> needs { sql.Db } fails { sql.Error } {
     let stored = worklog.store.all_tickets()?

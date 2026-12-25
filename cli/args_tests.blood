@@ -1,0 +1,65 @@
+namespace worklog.cli
+
+priv fn parsed(line: str) -> Args fails { cli.Usage } {
+    cli.parse<Args>(line.split(" "))?
+}
+
+/// The exit status of a command line that the parser refuses, or 0.
+priv fn refusal(line: str) -> u8 {
+    match (try parsed(line)) {
+        .Ok(_) => 0,
+        .Err(u) => u.code,
+    }
+}
+
+priv fn text_of_path(path: Option<std.path.OsPath>) -> str {
+    match path {
+        .Some(p) => p.display_safe(),
+        .None => "",
+    }
+}
+
+test "every command takes the global options, before or after its name" {
+    let commands = [
+        "init", "update", "ingest", "attribute", "compute", "resolve", "jira-sync", "report", "label",
+        "explain 2026-05-04", "db path", "help", "completion zsh",
+    ]
+    for command in commands {
+        for line in ["--config /c --db /d --no-color $command", "$command --config /c --db /d --no-color"] {
+            let g = parsed(line)?.global
+            assert (text_of_path(g.config), text_of_path(g.db), g.no_color) == ("/c", "/d", true)
+        }
+        let g = parsed(command)?.global
+        assert (text_of_path(g.config), text_of_path(g.db), g.no_color) == ("", "", false)
+    }
+}
+
+test "--db between the words of label is not a word" {
+    let args = parsed("label add PROJ-1 colour=green --db /d area=search")?
+    assert text_of_path(args.global.db) == "/d"
+    let .Label { words } = args.command else { fail NotFound {} }
+    assert words == ["add", "PROJ-1", "colour=green", "area=search"]
+}
+
+test "db takes its option before and after path" {
+    for line in ["db --db /d path", "db path --db /d"] {
+        let args = parsed(line)?
+        assert text_of_path(args.global.db) == "/d"
+        assert args.command is .Db { command: .Path }
+    }
+}
+
+test "a flag that can be repeated keeps every value" {
+    let args = parsed("report --filter a=1 --exclude c --filter b")?
+    let .Report { filter, exclude, .. } = args.command else { fail NotFound {} }
+    assert filter == ["a=1", "b"]
+    assert exclude == ["c"]
+}
+
+test "the parser refuses what isn't a command" {
+    let lines = [
+        "nope", "clear", "db foo", "db", "explain", "completion", "completion tcsh", "report --nope", "help --json",
+        "label add PROJ-1 a=b --db", "update --source git",
+    ]
+    for line in lines { assert refusal(line) == 2 }
+}

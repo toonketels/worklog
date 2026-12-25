@@ -1,0 +1,480 @@
+namespace worklog.cli
+
+// What each command does once the services it needs are there. wire.blood provides them.
+
+/// How the output of a command and its status line look.
+@derive(Copy)
+pub struct Look {
+    pub output: Theme
+    /// `.None` when there is no status line.
+    pub status: Option<Theme>
+}
+
+/// The first and the last day of a range, both included.
+@derive(Copy, Eq, Show)
+pub struct Range {
+    pub from: worklog.core.Day
+    pub to: worklog.core.Day
+}
+
+/// A label to set.
+@derive(Eq, Show)
+pub struct Label {
+    pub key: str
+    pub value: str
+}
+
+/// A label to remove: with a `value`, only when it has that value.
+@derive(Eq, Show)
+pub struct Label.Match {
+    pub key: str
+    pub value: Option<str>
+}
+
+/// What `label` is asked to do.
+@derive(Eq, Show)
+pub enum Label.Edit {
+    List
+    Add { ticket: str, labels: Vec<Label> }
+    Remove { ticket: str, labels: Vec<Label.Match> }
+}
+
+/// A command that uses the database, with its arguments checked.
+@derive(Eq, Show)
+pub enum Job {
+    Ingest { source: Option<str>, from: worklog.core.Day }
+    Attribute { scope: worklog.core.Scope }
+    Update { from: worklog.core.Day }
+    Compute
+    Resolve { range: Range }
+    JiraSync { scope: worklog.core.Scope }
+    Report { range: Range, options: worklog.core.ReportOptions }
+    Label { edit: Label.Edit }
+    Explain { day: worklog.core.Day, detail: worklog.core.Detail, ticket: Option<str> }
+}
+
+/// Checks the arguments of a command, so that a mistake in them changes nothing. `.None` for a command that
+/// doesn't use the database.
+pub fn plan(command: Cli, c: Config) -> Option<Job>
+needs { worklog.core.Sources, std.sys.Clock, std.sys.Fs } fails { Fault } {
+    let job: Job = match command {
+        .Ingest { source, from } => {
+            let _ = checked_sources(c, source)?
+            .Ingest { source: source.clone(), from: day_or(from, c.start_date)? }
+        },
+        .Attribute { all } => .Attribute(scope_of(all)),
+        .Update { from } => {
+            let _ = checked_sources(c, .None)?
+            .Update(day_or(from, c.start_date)?)
+        },
+        .Compute => .Compute,
+        .Resolve { from, to } => {
+            // The answers are tickets, so without project keys there is nothing to ask.
+            let _ = matcher_for(c)?
+            .Resolve(range_of(c, from, to)?)
+        },
+        .JiraSync { refresh } => .JiraSync(scope_of(refresh)),
+        .Report { from, to, group_by, csv, by_day, totals, filter, exclude } => {
+            if by_day && totals { fail .Usage { message: "choose one of --totals or --by-day" } }
+            let defaults = worklog.core.ReportOptions {}
+            .Report {
+                range: range_of(c, from, to)?,
+                options: worklog.core.ReportOptions {
+                    group_by: group_by.clone(),
+                    format: if csv { .Csv } else { .Text },
+                    view: if totals { .Totals } else if by_day { .ByDay } else { .PerDay },
+                    filters: filter.clone(),
+                    excludes: exclude.clone(),
+                    subtask_types: match c.jira {
+                        .Some(jira) => jira.subtask_types.clone(),
+                        .None => defaults.subtask_types.clone(),
+                    },
+                },
+            }
+        },
+        .Label { words } => .Label(label_edit(words, c)?),
+        .Explain { day, full, ticket } => .Explain {
+            day: day_of(day)?,
+            detail: if full { .Full } else { .Brief },
+            ticket: match ticket {
+                .Some(key) => .Some(matcher_for(c)?.canonical(key)),
+                .None => .None,
+            },
+        },
+        .Init | .Db { .. } | .Help { .. } | .Completion { .. } => return .None,
+    }
+    .Some(job)
+}
+
+/// What the status line calls the work.
+pub fn Job.verb(j: Job) -> str {
+    match j {
+        .Ingest { .. } => "ingesting",
+        .Attribute { .. } => "attributing",
+        .Update { .. } => "updating",
+        .Compute | .Resolve { .. } | .Report { .. } | .Explain { .. } => "computing",
+        .JiraSync { .. } => "asking Jira",
+        .Label { .. } => "labelling",
+    }
+}
+
+/// The steps that the status line shows from the start.
+pub fn Job.steps(j: Job) -> Vec<str> needs { worklog.core.Sources } fails { Fault } {
+    match j {
+        .Ingest { source, .. } => {
+            let steps = [s.name.clone() for s in chosen_sources(source)?]
+            steps.push(SAVING.clone())
+            steps
+        },
+        .Attribute { .. } => [RULES.clone(), SAVING.clone()],
+        .Update { .. } => {
+            let steps = [s.name.clone() for s in chosen_sources(.None)?]
+            steps.append_move([SAVING.clone(), RULES.clone()])
+            steps
+        },
+        .Compute | .Resolve { .. } | .Report { .. } | .Explain { .. } => [EVENTS.clone(), BLOCKS.clone(), SAVING.clone()],
+        .JiraSync { .. } => [TICKETS.clone(), PARENTS.clone()],
+        .Label { .. } => [],
+    }
+}
+
+priv fn scope_of(all: bool) -> worklog.core.Scope {
+    if all { .All } else { .NewOnly }
+}
+
+priv fn day_of(text: str) -> worklog.core.Day fails { Fault } {
+    try { worklog.core.Day.parse(text)? } catch {
+        std.Malformed { .. } => fail .Usage { message: "invalid date '$text' (expected YYYY-MM-DD)" },
+    }
+}
+
+priv fn day_or(text: Option<str>, default: worklog.core.Day) -> worklog.core.Day fails { Fault } {
+    match text {
+        .Some(given) => day_of(given)?,
+        .None => default,
+    }
+}
+
+priv fn range_of(c: Config, from: Option<str>, to: Option<str>) -> Range
+needs { std.sys.Clock, std.sys.Fs } fails { Fault } {
+    let first = day_or(from, c.start_date)?
+    let last = day_or(to, zone_for(c)?.day_of(std.sys.Clock.wall()))?
+    if last < first {
+        fail .Usage { message: "the last day, ${last.to_str()}, is before the first, ${first.to_str()}" }
+    }
+    Range { from: first, to: last }
+}
+
+priv const LABEL_USAGE: str = "usage: worklog label | label add TICKET KEY=VALUE .. | label rm TICKET KEY[=VALUE] .."
+
+priv fn label_edit(words: Vec<str>, c: Config) -> Label.Edit fails { Fault } {
+    if words.is_empty() { return .List }
+    if words.len() < 3 { fail .Usage(LABEL_USAGE.clone()) }
+    let items = words.slice(2, words.len())
+    match words[0] {
+        "add" => {
+            let labels = [label_in(item)? for item in items]
+            .Add { ticket: matcher_for(c)?.canonical(words[1]), labels }
+        },
+        "rm" => {
+            let labels = [label_match_in(item)? for item in items]
+            .Remove { ticket: matcher_for(c)?.canonical(words[1]), labels }
+        },
+        _ => fail .Usage(LABEL_USAGE.clone()),
+    }
+}
+
+/// Reads `key=value`.
+priv fn label_in(item: str) -> Label fails { Fault } {
+    let parts = std.text.split_once(item, "=") catch { _ => fail .Usage { message: "expected key=value, got '$item'" } }
+    if parts.after.is_empty() { fail .Usage { message: "expected key=value, got '$item'" } }
+    Label { key: label_key(parts.before)?, value: parts.after.clone() }
+}
+
+/// Reads `key` or `key=value`.
+priv fn label_match_in(item: str) -> Label.Match fails { Fault } {
+    match (try std.text.split_once(item, "=")) {
+        .Ok(parts) => {
+            if parts.after.is_empty() { fail .Usage { message: "expected a value after =, got '$item'" } }
+            Label.Match { key: label_key(parts.before)?, value: .Some(parts.after.clone()) }
+        },
+        .Err(_) => Label.Match { key: label_key(item)?, value: .None },
+    }
+}
+
+/// `raw` in lower case, when it can be the key of a label.
+priv fn label_key(raw: str) -> str fails { Fault } {
+    let key = std.text.lower(raw)
+    let is_valid = !key.is_empty() && key.byte(0) != '-'
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-') { is_valid = false }
+    }
+    if !is_valid { fail .Usage { message: "bad label key '$raw' (use [a-z0-9-])" } }
+    if key == STORY { fail .Usage { message: "'$STORY' is a reserved key" } }
+    key
+}
+
+/// What `report --group-by` takes besides the keys of labels.
+priv const STORY: str = "story"
+
+/// Writes to stdout.
+priv fn say(text: str) needs { std.sys.Stdio } fails { Fault } {
+    let is_read = std.sys.Stdio.write_out_or_broken_pipe(text) catch { e => fail .Io(e) }
+    if !is_read { fail .NoReader }
+}
+
+/// Writes a config to start from.
+pub fn init(path: std.path.OsPath)
+needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    write_starter(path) catch { e => fail .Config(e) }
+    say("wrote ${path.display_safe()}\nFill in every <your-..> value in it, then run `worklog update`.\n")?
+}
+
+/// Shows the overview, or the page about a topic of one or more words.
+pub fn help(topic: Vec<str>, look: Look) needs { std.sys.Stdio } fails { Fault } {
+    if topic.is_empty() { return say(paint(overview(), look.output))? }
+    let name = std.text.join(topic, " ")
+    let .Some(page) = help_topic(name, parser()) else {
+        let names = [doc.name.clone() for doc in commands()]
+        for t in TOPICS { names.push(t.clone()) }
+        fail .Usage { message: "unknown help topic '$name' (try: ${std.text.join(names, ", ")})" }
+    }
+    say(paint(page, look.output))?
+}
+
+/// Prints the script that completes the command line in a shell.
+pub fn completion(shell: Shell) needs { std.sys.Stdio } fails { Fault } {
+    let target: cli.Shell = match shell {
+        .Zsh => .Zsh,
+        .Bash => .Bash,
+        .Fish => .Fish,
+    }
+    say(cli.complete(parser(), target))?
+}
+
+priv fn parser() -> cli.Spec {
+    cli.with_version(cli.describe<Args>(PROGRAM), VERSION)
+}
+
+/// Prints where the database is.
+pub fn db_path(path: str) needs { std.sys.Stdio } fails { Fault } {
+    say("$path\n")?
+}
+
+// `sql.Db` can't be used in a callback inside a `scope`, so each command with a status line has its own copy
+// of the same lines. Nothing in the `scope` may leave it before `notify_all`: the drawing would never end.
+
+/// Reads the sources, or just `source`, and says how many events each had.
+pub fn ingest(c: Config, source: Option<str>, from: worklog.core.Day, look: Look)
+needs {
+    worklog.core.Sources, worklog.core.Progress, ProgressBoard, sql.Db, std.sys.Fs, std.sys.Clock,
+    std.sys.Stdio, std.os.Libc, std.tasks.Tasks,
+} fails { Fault } {
+    warn_missing(chosen_sources(source)?)
+    let done = std.sync.WaitFlag.new()
+    let out: Result<Vec<SourceCount>, Fault> = scope {
+        let t = fork { draw_status(done, look.status) }
+        let r = try run_ingest(c, source, from)
+        done.notify_all()
+        std.tasks.Task.join_ok(move t)
+        r
+    }
+    std.sync.WaitFlag.close(move done)
+    say(scanned_text(out?))?
+}
+
+/// Applies the rules and says how many decisions they made.
+pub fn attribute_events(c: Config, scope_: worklog.core.Scope, look: Look)
+needs {
+    worklog.core.Sources, worklog.core.Progress, ProgressBoard, sql.Db, std.sys.Fs, std.sys.Clock,
+    std.sys.Stdio, std.os.Libc, std.tasks.Tasks,
+} fails { Fault } {
+    let done = std.sync.WaitFlag.new()
+    let out: Result<u64, Fault> = scope {
+        let t = fork { draw_status(done, look.status) }
+        let r = try run_attribute(c, scope_)
+        done.notify_all()
+        std.tasks.Task.join_ok(move t)
+        r
+    }
+    std.sync.WaitFlag.close(move done)
+    say(attributed_text(out?))?
+}
+
+/// Reads all sources and applies the rules to new events.
+pub fn update(c: Config, from: worklog.core.Day, look: Look)
+needs {
+    worklog.core.Sources, worklog.core.Progress, ProgressBoard, sql.Db, std.sys.Fs, std.sys.Clock,
+    std.sys.Stdio, std.os.Libc, std.tasks.Tasks,
+} fails { Fault } {
+    warn_missing(chosen_sources(.None)?)
+    let done = std.sync.WaitFlag.new()
+    let out: Result<(Vec<SourceCount>, u64), Fault> = scope {
+        let t = fork { draw_status(done, look.status) }
+        let r = try run_update(c, from)
+        done.notify_all()
+        std.tasks.Task.join_ok(move t)
+        r
+    }
+    std.sync.WaitFlag.close(move done)
+    let (scanned, attributed) = out?
+    say("${scanned_text(scanned)}${attributed_text(attributed)}")?
+}
+
+priv fn warn_missing(sources: Vec<worklog.core.Sources.Info>) needs { std.sys.Fs, std.sys.Stdio } {
+    for (source, path) in missing_paths(sources) {
+        std.sys.Stdio.eprintln(worklog.core.one_line("warning: $source path missing: $path"))
+    }
+}
+
+priv fn scanned_text(counts: Vec<SourceCount>) -> str {
+    let out = ""
+    for count in counts { out.push("${count.name}: ${count.scanned} events scanned\n") }
+    out
+}
+
+priv fn attributed_text(rows: u64) -> str {
+    "$rows auto attributions written\n"
+}
+
+/// Works out the intervals and says how many there are.
+pub fn compute_intervals(c: Config, look: Look)
+needs {
+    worklog.core.Progress, ProgressBoard, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc,
+    std.tasks.Tasks,
+} fails { Fault } {
+    say("${refresh(c, look)?} intervals materialized\n")?
+}
+
+/// Works out the intervals behind a status line. Returns how many there are.
+priv fn refresh(c: Config, look: Look) -> u64
+needs {
+    worklog.core.Progress, ProgressBoard, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc,
+    std.tasks.Tasks,
+} fails { Fault } {
+    let done = std.sync.WaitFlag.new()
+    let out: Result<u64, Fault> = scope {
+        let t = fork { draw_status(done, look.status) }
+        let r = try run_compute(c)
+        done.notify_all()
+        std.tasks.Task.join_ok(move t)
+        r
+    }
+    std.sync.WaitFlag.close(move done)
+    out?
+}
+
+/// Looks up the tickets and says how many were found.
+pub fn jira_sync(scope_: worklog.core.Scope, look: Look)
+needs {
+    worklog.core.Tracker, worklog.core.Progress, ProgressBoard, sql.Db, std.sys.Clock, std.sys.Stdio,
+    std.os.Libc, std.tasks.Tasks,
+} fails { Fault } {
+    let done = std.sync.WaitFlag.new()
+    let out: Result<(u64, u64), Fault> = scope {
+        let t = fork { draw_status(done, look.status) }
+        let r = try sync_tickets(scope_)
+        done.notify_all()
+        std.tasks.Task.join_ok(move t)
+        r
+    }
+    std.sync.WaitFlag.close(move done)
+    let (synced, missing) = out?
+    say("synced $synced tickets, $missing recorded missing\n")?
+    let skipped = unusable_keys() catch { e => fail .Store(worklog.store.Error.of(e)) }
+    if !skipped.is_empty() {
+        let keys = worklog.core.one_line(std.text.join(skipped, ", "))
+        say("skipped ${skipped.len()} assigned by hand whose key isn't valid: $keys\n")?
+    }
+}
+
+/// Shows the hours in a range of days.
+pub fn report(c: Config, range: Range, options: worklog.core.ReportOptions, look: Look)
+needs {
+    worklog.core.Progress, ProgressBoard, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc,
+    std.tasks.Tasks,
+} fails { Fault } {
+    if options.group_by is .Some(key) { check_group(key)? }
+    let _ = refresh(c, look)?
+    let lines = report_lines(range, options) catch { e => fail .Store(worklog.store.Error.of(e)) }
+    // CSV is for other programs, so it never has colours.
+    say(if options.format == .Csv { csv_text(lines) } else { paint(lines, look.output) })?
+}
+
+/// The bytes of a CSV report are exact for another program. A terminal could take a label for a code.
+priv fn csv_text(lines: Vec<worklog.core.Line>) -> str needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(STDOUT) { return worklog.core.plain(lines) }
+    let out = ""
+    for line in lines {
+        for part in line.spans { out.push(worklog.core.one_line(part.text)) }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn check_group(key: str) needs { sql.Db } fails { Fault } {
+    let keys = worklog.store.label_keys() catch { e => fail .Store(worklog.store.Error.of(e)) }
+    if key == STORY || keys.contains(key) { return }
+    fail .Usage { message: "unknown group-by: $key (use '$STORY' or a label key: ${std.text.join(keys, ", ")})" }
+}
+
+priv fn report_lines(range: Range, options: worklog.core.ReportOptions) -> Vec<worklog.core.Line>
+needs { sql.Db } fails { sql.Error } {
+    let rows = worklog.store.intervals_between(range.from, range.to)?
+    worklog.core.render_report(rows, worklog.store.all_tickets()?, worklog.store.all_labels()?, options)
+}
+
+/// Shows what the hours of a day are based on.
+pub fn explain(c: Config, day: worklog.core.Day, detail: worklog.core.Detail, ticket: Option<str>, look: Look)
+needs {
+    worklog.core.Progress, ProgressBoard, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc,
+    std.tasks.Tasks,
+} fails { Fault } {
+    let zone = zone_for(c)?
+    let _ = refresh(c, look)?
+    let lines = explain_lines(day, zone, detail, ticket) catch { e => fail .Store(worklog.store.Error.of(e)) }
+    say(paint(lines, look.output))?
+}
+
+priv fn explain_lines(day: worklog.core.Day, z: worklog.core.Zone, detail: worklog.core.Detail, ticket: Option<str>)
+    -> Vec<worklog.core.Line> needs { sql.Db } fails { sql.Error } {
+    let rows = worklog.store.intervals_between(day, day)?
+    let events: Map<i64, worklog.core.Event> = Map.new()
+    for event in move worklog.store.all_events()? { events.insert(event.id, event) }
+    worklog.core.render_explain(day, rows, events, worklog.store.current_attributions()?, z, detail, ticket)
+}
+
+/// Lists the labels, or changes those of a ticket.
+pub fn label(edit: Label.Edit) needs { sql.Db, std.sys.Stdio } fails { Fault } {
+    let text = apply_label(edit) catch { e => fail .Store(worklog.store.Error.of(e)) }
+    say(text)?
+}
+
+/// Returns what to tell the user.
+priv fn apply_label(edit: Label.Edit) -> str needs { sql.Db } fails { sql.Error } {
+    match edit {
+        .List => {
+            let out = ""
+            worklog.store.all_labels()?.for_each { ticket, own =>
+                let pairs: Vec<str> = []
+                own.for_each { key, value => pairs.push("$key=$value") }
+                out.push(worklog.core.one_line("$ticket  ${std.text.join(pairs, " ")}"))
+                out.push("\n")
+            }
+            out
+        },
+        .Add { ticket, labels } => {
+            sql.tx_write { mut tx =>
+                for l in labels { worklog.store.set_label(tx, ticket, l.key, l.value)? }
+            }?
+            "${worklog.core.one_line("labelled $ticket")}\n"
+        },
+        .Remove { ticket, labels } => {
+            sql.tx_write { mut tx =>
+                for l in labels { worklog.store.remove_label(tx, ticket, l.key, l.value)? }
+            }?
+            "${worklog.core.one_line("updated $ticket")}\n"
+        },
+    }
+}
