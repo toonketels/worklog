@@ -1,0 +1,167 @@
+namespace worklog.cli
+
+/// A tracker with a ticket for every key but `missing`, whose parents are in `parents`. Asking for `broken` fails.
+/// It notes every key it is asked for in `/asked`.
+priv layer worklog.core.Tracker.Fake(missing: Vec<str>, parents: Map<str, str>, broken: str): worklog.core.Tracker
+needs { std.sys.Fs } {
+    fn issue(key: str) -> worklog.core.Lookup {
+        note("/asked", key)
+        if key == broken { return .Failed { message: "no answer for $key" } }
+        if missing.contains(key) { return .Missing }
+        .Found(worklog.core.Issue {
+            // PROJ-90 has moved to another project.
+            key: if key == "PROJ-90" { "OPS-90" } else { key.clone() },
+            summary: "Summary of $key",
+            kind: if parents.contains(key) { "Sub-task" } else { "Story" },
+            parent_key: parents.lookup(key),
+            status: "Done",
+        })
+    }
+}
+
+/// The keys the tracker was asked for since the last call.
+priv fn asked() -> str needs { std.sys.Fs } {
+    let keys = noted("/asked").trim().replace("\n", " ")
+    let _ = try std.sys.write_text("/asked", "")
+    keys
+}
+
+priv fn parents_of(pairs: Vec<(str, str)>) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for pair in pairs { m.insert(pair.0.clone(), pair.1.clone()) }
+    m
+}
+
+/// An empty database with an event for each ticket.
+priv fn prepare_for(tickets: Vec<str>) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs }
+fails { worklog.store.Error, std.sys.IoError, sql.Error, std.Malformed, worklog.core.TicketMatcher.Error } {
+    prepare()?
+    for i in 0..tickets.len() {
+        store("git", [commit("e$i", "x")?])?
+        decide(id_of("git:e$i")?, .Ticket(tickets[i].clone()))?
+    }
+}
+
+/// A ticket that an earlier run didn't find.
+priv fn leave_missing(key: str) needs { sql.Db } fails { sql.Error } {
+    let t = worklog.core.Ticket {
+        key: key.clone(), summary: .None, kind: .None, parent_key: .None, status: .None, synced_at: "x",
+    }
+    sql.tx_write { mut tx => worklog.store.save_ticket(tx, t)? }?
+}
+
+/// The stored tickets as `PROJ-1 Summary of PROJ-1`, sorted. One that is missing is only its key.
+priv fn cached() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let lines: Vec<str> = []
+    worklog.store.all_tickets()?.for_each { key, t =>
+        lines.push(match t.summary {
+            .Some(summary) => "$key $summary",
+            .None => key.clone(),
+        })
+    }
+    lines.sort()
+    lines
+}
+
+test "sync asks for each ticket once in key order, then for the parents" {
+    let parents = parents_of([("PROJ-2", "PROJ-10"), ("PROJ-1", "PROJ-20"), ("PROJ-3", "PROJ-10"), ("PROJ-10", "PROJ-30")])
+    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake(["PROJ-4"], parents, NOBODY) } {
+        prepare_for(["PROJ-3", "PROJ-2", "PROJ-4", "PROJ-1", "PROJ-2"])?
+        assert sync_tickets(.NewOnly)? == (5, 1)
+        // Only one level up: PROJ-30 stays unknown.
+        assert asked() == "PROJ-1 PROJ-2 PROJ-3 PROJ-4 PROJ-10 PROJ-20"
+        let tickets = worklog.store.all_tickets()?
+        assert tickets.lookup("PROJ-1") == .Some(worklog.core.Ticket {
+            key: "PROJ-1",
+            summary: .Some("Summary of PROJ-1"),
+            kind: .Some("Sub-task"),
+            parent_key: .Some("PROJ-20"),
+            status: .Some("Done"),
+            synced_at: "1970-01-01T00:00:00.000Z",
+        })
+        assert tickets.lookup("PROJ-4") == .Some(worklog.core.Ticket {
+            key: "PROJ-4", summary: .None, kind: .None, parent_key: .None, status: .None, synced_at: "1970-01-01T00:00:00.000Z",
+        })
+        assert noted("/log") == "tickets 0/4\ntickets 1/4\ntickets 2/4\ntickets 3/4\ntickets 4/4\ntickets finished\nparents 0/2\nparents 1/2\nparents 2/2\nparents finished\n"
+    }
+}
+
+test "a second run skips only the tickets known to be missing" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake(["PROJ-4"], Map.new(), NOBODY) } {
+        prepare_for(["PROJ-1", "PROJ-4"])?
+        assert sync_tickets(.NewOnly)? == (1, 1)
+        assert asked() == "PROJ-1 PROJ-4"
+        assert sync_tickets(.NewOnly)? == (1, 0)
+        assert asked() == "PROJ-1"
+        assert sync_tickets(.All)? == (1, 1)
+        assert asked() == "PROJ-1 PROJ-4"
+    }
+}
+
+test "a stored parent is asked for again only when everything is" {
+    let parents = parents_of([("PROJ-1", "PROJ-10"), ("PROJ-2", "PROJ-1")])
+    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake([], parents, NOBODY) } {
+        prepare_for(["PROJ-1", "PROJ-2"])?
+        leave_missing("PROJ-10")?
+        assert sync_tickets(.NewOnly)? == (2, 0)
+        assert asked() == "PROJ-1 PROJ-2"
+        // PROJ-1 is a parent too, but this run has already asked for it.
+        assert sync_tickets(.All)? == (3, 0)
+        assert asked() == "PROJ-1 PROJ-2 PROJ-10"
+        assert cached()? == ["PROJ-1 Summary of PROJ-1", "PROJ-10 Summary of PROJ-10", "PROJ-2 Summary of PROJ-2"]
+        assert sync_tickets(.NewOnly)? == (2, 0)
+        assert asked() == "PROJ-1 PROJ-2"
+    }
+}
+
+test "a ticket that moved is stored under its new key" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake([], Map.new(), NOBODY) } {
+        prepare_for(["PROJ-90"])?
+        assert sync_tickets(.NewOnly)? == (1, 0)
+        assert cached()? == ["OPS-90 Summary of PROJ-90"]
+    }
+}
+
+test "events for no ticket ask nothing" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake([], Map.new(), NOBODY) } {
+        prepare_for([])?
+        store("git", [commit("a", "x")?, commit("b", "undecided")?])?
+        decide(id_of("git:a")?, .Other)?
+        assert sync_tickets(.All)? == (0, 0)
+        assert asked() == ""
+    }
+}
+
+test "only keys of tickets are asked for" {
+    let parents = parents_of([("PROJ-1", "../admin"), ("PROJ-2", "proj-10")])
+    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake([], parents, NOBODY) } {
+        prepare_for(["PROJ-1", "PROJ-2", "PLAIN", "PROJ-3/X"])?
+        assert sync_tickets(.All)? == (2, 0)
+        assert asked() == "PROJ-1 PROJ-2"
+    }
+}
+
+test "the first failure stops the run and keeps what was saved" {
+    let parents = parents_of([("PROJ-1", "PROJ-10"), ("PROJ-2", "PROJ-20")])
+    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress } {
+        prepare_for(["PROJ-1", "PROJ-2", "PROJ-3"])?
+        provide { worklog.core.Tracker.Fake([], parents, "PROJ-2") } {
+            assert (try sync_tickets(.NewOnly)).err() == .Some(.Tracker { message: "no answer for PROJ-2" })
+        }
+        assert asked() == "PROJ-1 PROJ-2"
+        assert cached()? == ["PROJ-1 Summary of PROJ-1"]
+        assert noted("/log") == "tickets 0/3\ntickets 1/3\ntickets finished\n"
+        provide { worklog.core.Tracker.Fake([], parents, "PROJ-10") } {
+            assert (try sync_tickets(.NewOnly)).err() == .Some(.Tracker { message: "no answer for PROJ-10" })
+        }
+        assert cached()? == ["PROJ-1 Summary of PROJ-1", "PROJ-2 Summary of PROJ-2", "PROJ-3 Summary of PROJ-3"]
+        assert noted("/log").ends_with("tickets finished\nparents 0/2\nparents finished\n")
+    }
+}
+
+test "a database that can't be used is a fault of the store" {
+    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake([], Map.new(), NOBODY) } {
+        assert (try sync_tickets(.All)).err() is .Some(.Store(_))
+        assert asked() == ""
+    }
+}

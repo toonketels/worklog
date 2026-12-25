@@ -1,7 +1,7 @@
 namespace worklog.integrations
 
 /// How to recognise Jira tickets and look them up. `site` and `email` are empty when not configured.
-@derive(Eq, Show)
+@derive(Eq)
 pub struct JiraConfig {
     pub site: str
     pub email: str
@@ -10,4 +10,218 @@ pub struct JiraConfig {
     pub subtask_types: Vec<str>
     /// A program and its arguments that print the API token. Empty when not configured.
     pub token_command: Vec<str>
+}
+
+/// Written by hand to leave out the token command, because an argument could be a secret.
+impl std.Show for JiraConfig {
+    fn show(x: JiraConfig, mut s: str) {
+        // Names every field, so that a new one can't be forgotten here.
+        let JiraConfig { site, email, project_keys, subtask_types, token_command } = x
+        s.push("JiraConfig { site: $site, email: $email, project_keys: $project_keys, subtask_types: $subtask_types, ")
+        s.push("token_command: (${token_command.len()} arguments, hidden) }")
+    }
+}
+
+/// Why there is no API token, in words for the user. It never quotes what the token command printed.
+@derive(Eq, Show)
+pub struct JiraConfig.TokenError {
+    pub message: str
+}
+
+priv const TOKEN_VARIABLE: str = "JIRA_API_TOKEN"
+
+/// The seconds to wait before the second, third and fourth attempt.
+priv const WAITS: [u64; 3] = [1, 2, 4]
+
+/// The longest wait that Jira can ask for, in seconds.
+priv const MAX_WAIT: u64 = 30
+
+/// For each attempt, in milliseconds.
+priv const TIME_LIMITS: http.ClientTimeout = http.ClientTimeout {
+    connect_ms: 10_000,
+    headers_ms: 30_000,
+    total_ms: 30_000,
+    idle_ms: 10_000,
+}
+
+/// An answer has only four fields of a ticket, so a longer one isn't from Jira.
+priv const MAX_ANSWER_BYTES: u64 = 1_048_576
+
+/// The API token: `JIRA_API_TOKEN`, else what the token command prints.
+pub fn jira_token(j: JiraConfig) -> std.Redacted<str>
+needs { std.sys.Env, std.sys.Process } fails { JiraConfig.TokenError } {
+    let set = std.sys.Env.var_strict(TOKEN_VARIABLE) catch {
+        std.Malformed { .. } => fail JiraConfig.TokenError { message: "$TOKEN_VARIABLE is not valid UTF-8" },
+    }
+    if set is .Some(token) && !token.is_empty() { return std.Redacted.new(token.clone()) }
+    if j.token_command.is_empty() {
+        fail JiraConfig.TokenError {
+            message: "there is no Jira token: set $TOKEN_VARIABLE, or tracker.jira.token_command in the config",
+        }
+    }
+    token_from(j.token_command)?
+}
+
+/// Runs a program and its arguments without a shell and returns what it prints, trimmed.
+priv fn token_from(command: Vec<str>) -> std.Redacted<str>
+needs { std.sys.Process } fails { JiraConfig.TokenError } {
+    let cmd = std.sys.command(command[0])
+    cmd.args = command.slice(1, command.len())
+    // The program may ask the user something.
+    cmd.stderr = .Inherit
+    // Messages leave out the arguments, which could hold a secret, and what the program printed.
+    let shown = "token_command \"${command[0]}\""
+    let output = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => fail JiraConfig.TokenError { message: "can't run $shown: ${kind.message()}" },
+    }
+    match output.status {
+        .Code(0) => {},
+        .Code(code) => fail JiraConfig.TokenError { message: "$shown exited with $code" },
+        .Signal(number) => fail JiraConfig.TokenError { message: "$shown was stopped by signal $number" },
+        .Unknown => fail JiraConfig.TokenError { message: "$shown failed" },
+    }
+    let token = output.stdout.trim()
+    if token.is_empty() { fail JiraConfig.TokenError { message: "$shown printed nothing" } }
+    if token.contains("\n") || token.contains("\r") {
+        fail JiraConfig.TokenError { message: "$shown printed more than one line; it must print only the token" }
+    }
+    std.Redacted.new(token)
+}
+
+/// The value of the `Authorization` header that logs `email` in with an API token.
+pub fn basic_auth(email: str, move token: std.Redacted<str>) -> std.Redacted<str> {
+    let login = "$email:${token.expose()}"
+    std.Redacted.new("Basic ${std.enc.base64_str(login, .Standard)}")
+}
+
+/// Whether the token may be sent to `site`: an https address with a host, and without a user name,
+/// a password, a query or a fragment.
+pub fn is_safe_site(site: str) -> bool {
+    // The parser repairs or drops some of these. The address of a ticket is made from the text itself.
+    for i in 0..site.len() {
+        let b = site.byte(i)
+        if b <= ' ' || b == '?' || b == '#' || b == '@' || b == '\\' { return false }
+    }
+    if !site.starts_with("https://") || site.starts_with("https:///") { return false }
+    (try http.parse_url(site)).is_ok()
+}
+
+priv const UNSAFE_SITE: str = "the address of Jira must be an https address with a host, without a user name, a password, ? or #"
+
+/// Looks up tickets in the Jira at `site`. `auth` is the value of the `Authorization` header, see `basic_auth`.
+pub layer worklog.core.Tracker.Jira(site: str, move auth: std.Redacted<str>): worklog.core.Tracker
+needs { http.Client, std.sys.Clock } {
+    fn issue(key: str) -> worklog.core.Lookup {
+        if !is_safe_site(site) { return .Failed { message: UNSAFE_SITE.clone() } }
+        // The key becomes part of the address.
+        if !worklog.core.is_ticket(key) { return .Failed { message: "not the key of a ticket: $key" } }
+        ask(site, auth, key)
+    }
+}
+
+/// Asks for one ticket. The caller has checked `site` and `key`.
+priv fn ask(site: str, auth: std.Redacted<str>, key: str) -> worklog.core.Lookup needs { http.Client, std.sys.Clock } {
+    let base = std.text.strip_suffix(site, "/") ?? site.clone()
+    let request = http.ClientRequest.get("$base/rest/api/3/issue/$key?fields=summary,issuetype,parent,status")
+        .with_timeout(TIME_LIMITS)
+        .with_max_response_bytes(MAX_ANSWER_BYTES)
+    let filled = try {
+        request.headers.set("Authorization", auth.expose())?
+        request.headers.set("Accept", "application/json")?
+    }
+    // The error itself says which byte of the login is wrong.
+    if filled.is_err() { return .Failed { message: "the email address or the token can't be sent to Jira" } }
+    match (try send(request)) {
+        .Ok(response) => lookup_of(response, key),
+        .Err(e) => .Failed { message: failure_of(e, key) },
+    }
+}
+
+/// Sends a request, again after a wait when Jira is busy or broken, or the connection fails or drops. Redirects aren't
+/// followed, so the login never goes to another address.
+priv fn send(request: http.ClientRequest) -> http.ClientResponse
+needs { http.Client, std.sys.Clock } fails { http.ClientError } {
+    for wait in WAITS {
+        let seconds = match (try http.Client.execute(request)) {
+            .Ok(response) => {
+                if response.status != 429 && response.status / 100 != 5 { return response.clone() }
+                let asked = http.parse_retry_after_secs(response.header("Retry-After") ?? "")
+                std.num.min(asked ?? wait, MAX_WAIT)
+            },
+            .Err(e) => {
+                if !e.is_retryable() { fail e.clone() }
+                wait
+            },
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: seconds.to_i64() * 1_000_000_000 })
+    }
+    http.Client.execute(request)?
+}
+
+/// What Jira's answer says about the ticket `key`. No message quotes the body.
+priv fn lookup_of(response: http.ClientResponse, key: str) -> worklog.core.Lookup {
+    match response.status {
+        200 => {
+            let issue: Option<worklog.core.Issue> = try { parse_issue(std.bytes.to_str(response.body)?)? }
+            match issue {
+                .Some(found) => .Found(found.clone()),
+                .None => .Failed { message: "Jira's answer for $key is not what worklog expects" },
+            }
+        },
+        404 => .Missing,
+        401 | 403 => .Failed { message: "Jira refused the login: check tracker.jira.email and the token" },
+        status => .Failed { message: "Jira answered $status for $key" },
+    }
+}
+
+/// Why there is no answer about `key`. The details of an error can quote what was sent or received, so they
+/// are left out, except those of a connection that was never made.
+priv fn failure_of(e: http.ClientError, key: str) -> str {
+    let .Request { kind, .. } = e else { return "Jira's answer for $key is too long or damaged" }
+    let why = match kind {
+        .Dns { .. } => "its address can't be found",
+        .Connect { detail } => detail.clone(),
+        .Tls { .. } => "there is no secure connection",
+        .Timeout { .. } => "it takes too long",
+        _ => "the connection failed",
+    }
+    "can't reach Jira for $key: $why"
+}
+
+/// The parts of an answer that matter.
+@derive(std.Json)
+priv struct IssueJson {
+    key: str
+    fields: FieldsJson
+}
+
+@derive(std.Json)
+priv struct FieldsJson {
+    summary: str
+    issuetype: NameJson
+    status: NameJson
+}
+
+@derive(std.Json)
+priv struct NameJson {
+    name: str
+}
+
+/// Reads Jira's description of a ticket.
+pub fn parse_issue(body: str) -> worklog.core.Issue fails { std.json.Bad } {
+    let IssueJson { key, fields } = std.json.decode<IssueJson>(body)?
+    worklog.core.Issue {
+        key,
+        summary: fields.summary.clone(),
+        kind: fields.issuetype.name.clone(),
+        parent_key: parent_key_of(body),
+        status: fields.status.name.clone(),
+    }
+}
+
+/// The key of the parent in an answer that is valid JSON. A parent without a proper key counts as none, so
+/// that one odd ticket doesn't stop a sync.
+priv fn parent_key_of(body: str) -> Option<str> {
+    let key = try { std.json.Cursor.new(body).field("fields")?.field("parent")?.field("key")?.as_str()? }
+    key.ok()
 }

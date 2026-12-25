@@ -195,6 +195,20 @@ pub fn Config.check_git(c: Config) fails { Config.Error } {
     if has_placeholder(git.author) { fail unfilled(c.path, "sources.git.author") }
 }
 
+/// The Jira settings, when they are enough to look up tickets. For jira-sync to call before it asks for the token.
+pub fn Config.jira_for_sync(c: Config) -> worklog.integrations.JiraConfig fails { Config.Error } {
+    let unset = error_in(c.path, "tracker.jira.site must be set for jira-sync")
+    let .Some(jira) = c.jira else { fail unset }
+    if jira.site.trim().is_empty() { fail unset }
+    if has_placeholder(jira.site) { fail unfilled(c.path, "tracker.jira.site") }
+    if !worklog.integrations.is_safe_site(jira.site) {
+        fail error_in(c.path, "tracker.jira.site must be an https address without a user name, a password, ? or #")
+    }
+    if jira.email.trim().is_empty() { fail error_in(c.path, "tracker.jira.email must be set for jira-sync") }
+    if has_placeholder(jira.email) { fail unfilled(c.path, "tracker.jira.email") }
+    jira.clone()
+}
+
 /// Where the config file is: `flag`, else in the user's config folder.
 pub fn config_path(flag: Option<std.path.OsPath>) -> std.path.OsPath needs { std.sys.Env } fails { Config.Error } {
     if flag is .Some(path) {

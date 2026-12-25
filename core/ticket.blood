@@ -67,6 +67,13 @@ pub fn TicketMatcher.canonical(m: TicketMatcher, raw: str) -> str {
     m.find_first(raw) ?? std.text.upper(raw)
 }
 
+/// Whether `text` is exactly the key of a ticket, in any project: `[A-Z][A-Z0-9_]*-` and digits.
+pub fn is_ticket(text: str) -> bool {
+    let .Some(dash) = (try text.find("-")).ok() else { return false }
+    let digits = dash + 1
+    is_key(text[0..dash]) && digits < text.len() && digits_end(text, digits) == text.len()
+}
+
 priv fn is_key(key: str) -> bool {
     if key.is_empty() || !std.text.is_ascii_upper(key.byte(0)) { return false }
     for i in 1..key.len() {

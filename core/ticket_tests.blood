@@ -82,3 +82,10 @@ test "a key is upper-case ASCII, starting with a letter" {
     }
     assert TicketMatcher.new(["A", "B2_C", "A"])?.find_all("a-1 b2_c-2") == ["A-1", "B2_C-2"]
 }
+
+test "a ticket is an upper-case key, a dash and digits" {
+    for text in ["PROJ-1", "B2_C-07", "A-1"] { assert is_ticket(text) }
+    for text in ["", "-", "-1", "PROJ", "PROJ-", "proj-1", "PROJ_1", "PROJ-1a", "PROJ-1-2", "PROJ-1 ", " PROJ-1", "1A-1", "PRÖJ-1", "PROJ-١", "PROJ-1/x"] {
+        assert !is_ticket(text)
+    }
+}

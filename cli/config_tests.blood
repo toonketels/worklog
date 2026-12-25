@@ -311,6 +311,35 @@ test "git placeholders are refused before a scan" {
     parse(REQUIRED)?.check_git()?
 }
 
+test "jira-sync needs a site and an email address" {
+    let start = "$REQUIRED[tracker.jira]\n"
+    let email = "email = \"ada@example.com\"\n"
+    let good = parse("${start}${email}site = \"https://example.atlassian.net/\"")?.jira_for_sync()?
+    assert good.site == "https://example.atlassian.net/" && good.email == "ada@example.com"
+
+    let site = "site = \"https://example.atlassian.net\"\n"
+    let not_safe = "config.toml: tracker.jira.site must be an https address without a user name, a password, ? or #"
+    let cases: Vec<(str, str)> = [
+        (REQUIRED, "config.toml: tracker.jira.site must be set for jira-sync"),
+        ("$start$email", "config.toml: tracker.jira.site must be set for jira-sync"),
+        ("$start${email}site = \" \"", "config.toml: tracker.jira.site must be set for jira-sync"),
+        ("$start${email}site = \"https://<your-site>.atlassian.net\"", "config.toml: tracker.jira.site still has a placeholder; fill it in"),
+        ("$start${email}site = \"http://example.atlassian.net\"", not_safe.clone()),
+        ("$start${email}site = \"https://ada:s3cret@example.atlassian.net\"", not_safe.clone()),
+        ("$start$site", "config.toml: tracker.jira.email must be set for jira-sync"),
+        ("$start${site}email = \"\"", "config.toml: tracker.jira.email must be set for jira-sync"),
+        ("$start${site}email = \"<your-email>\"", "config.toml: tracker.jira.email still has a placeholder; fill it in"),
+    ]
+    for case in cases {
+        assert (try parse(case.0)?.jira_for_sync()).err() == .Some(Config.Error { message: case.1.clone() })
+    }
+}
+
+test "showing a config hides the token command" {
+    let c = parse("$REQUIRED[tracker.jira]\ntoken_command = [\"print-token\", \"s3cret\"]")?
+    assert std.text.show(c).contains("token_command: (2 arguments, hidden)") && !std.text.show(c).contains("s3cret")
+}
+
 test "config lookup order" {
     provide { std.sys.Env.Test } {
         assert (try config_path(.None)).err() == .Some(Config.Error {
