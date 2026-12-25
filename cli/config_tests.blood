@@ -1,0 +1,445 @@
+namespace worklog.cli
+
+priv const EXAMPLE: str = """
+timezone = "Europe/London"
+start_date = "2026-01-01"
+gap_minutes = 60
+pad_minutes = 15
+# database = "~/.local/share/worklog/worklog.db"
+
+[sources.git]
+roots = ["~/code"]
+author = "Your Name"     # passed to git log --author
+max_depth = 3
+
+[sources.claude]
+projects_dir = "~/.claude/projects"
+
+[sources.zsh]
+history = "~/.zsh_history"
+
+[tracker.jira]
+site = "https://example.atlassian.net"
+email = "you@example.com"
+project_keys = ["PROJ"]
+subtask_types = ["Sub-task"]
+# token_command = ["security", "find-generic-password", "-s", "worklog-jira", "-w"]
+"""
+
+/// The settings that every config needs.
+priv const REQUIRED: str = "timezone = \"Europe/London\"\nstart_date = \"2026-01-01\"\n"
+
+priv fn parse(text: str) -> Config fails { Config.Error } {
+    parse_config(text, "/home/ada/.config/worklog/config.toml", "/home/ada")?
+}
+
+/// The message that `text` is refused with, or nothing when it is accepted.
+priv fn message(text: str) -> str {
+    match (try parse(text)) {
+        .Ok(_) => "",
+        .Err(e) => e.message.clone(),
+    }
+}
+
+/// Like `message`, for a config that also has the required settings.
+priv fn message_with(text: str) -> str {
+    message("$REQUIRED$text")
+}
+
+priv fn minutes(n: i64) -> std.time.Duration {
+    std.time.Duration { ns: n * 60_000_000_000 }
+}
+
+/// A file in the format of the system's zone files, for a zone that is always UTC.
+priv fn utc_zone_file() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("TZif")
+    for _ in 0..16 { b.push_byte(0) }
+    // Of the six counts only two aren't 0: one type of local time, and four bytes of names.
+    for count in [0u32, 0, 0, 0, 1, 4] { b.push_u32_be(count) }
+    b.push_u32_be(0)
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_str("UTC")
+    b.push_byte(0)
+    b.into_vec()
+}
+
+priv fn add_zone(name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "/usr/share/zoneinfo/$name"
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, utc_zone_file())?
+}
+
+priv fn os(path: str) -> std.path.OsPath {
+    std.path.OsPath.from_str(path)
+}
+
+/// `/c/`, a byte that isn't UTF-8, and `.toml`.
+priv fn odd_path() -> std.path.OsPath {
+    let b = std.bytes.Bytes.new()
+    b.push_str("/c/")
+    b.push_byte(0xff)
+    b.push_str(".toml")
+    std.path.OsPath.from_owned_bytes(move b)
+}
+
+test "the full example" {
+    let c = parse(EXAMPLE)?
+    assert c == Config {
+        path: "/home/ada/.config/worklog/config.toml",
+        zone_name: "Europe/London",
+        start_date: worklog.core.Day.parse("2026-01-01")?,
+        gap: minutes(60),
+        pad: minutes(15),
+        database: .None,
+        git: .Some(worklog.integrations.GitConfig {
+            roots: ["/home/ada/code"],
+            author: "Your Name",
+            max_depth: 3,
+        }),
+        claude: .Some(worklog.integrations.ClaudeConfig { projects_dir: "/home/ada/.claude/projects" }),
+        zsh: .Some(worklog.integrations.ZshConfig { history: "/home/ada/.zsh_history" }),
+        jira: .Some(worklog.integrations.JiraConfig {
+            site: "https://example.atlassian.net",
+            email: "you@example.com",
+            project_keys: ["PROJ"],
+            subtask_types: ["Sub-task"],
+            token_command: [],
+        }),
+    }
+    assert c.matcher()?.find_first("proj_7") == .Some("PROJ-7")
+}
+
+test "settings that differ from the defaults" {
+    let c = parse("""
+timezone = "Asia/Tokyo"
+start_date = "2026-05-04"
+gap_minutes = 30
+pad_minutes = 5
+database = "~/worklog.db"
+[sources.git]
+roots = ["~", "/srv/alpha"]
+author = "Ada Example"
+max_depth = 1
+[sources.claude]
+projects_dir = "/srv/prompts"
+[sources.zsh]
+history = "~/history"
+[tracker.jira]
+project_keys = ["PROJ", "OPS"]
+subtask_types = ["Sub-task", "Bug"]
+token_command = ["pass", "show", "jira"]
+""")?
+    assert c.zone_name == "Asia/Tokyo"
+    assert c.start_date.to_str() == "2026-05-04"
+    assert c.gap == minutes(30)
+    assert c.pad == minutes(5)
+    assert c.database == .Some("/home/ada/worklog.db")
+    assert c.git == .Some(worklog.integrations.GitConfig {
+        roots: ["/home/ada", "/srv/alpha"],
+        author: "Ada Example",
+        max_depth: 1,
+    })
+    assert c.claude == .Some(worklog.integrations.ClaudeConfig { projects_dir: "/srv/prompts" })
+    assert c.zsh == .Some(worklog.integrations.ZshConfig { history: "/home/ada/history" })
+    assert c.jira == .Some(worklog.integrations.JiraConfig {
+        site: "",
+        email: "",
+        project_keys: ["PROJ", "OPS"],
+        subtask_types: ["Sub-task", "Bug"],
+        token_command: ["pass", "show", "jira"],
+    })
+}
+
+test "empty tables turn sources on with the defaults" {
+    let c = parse("$REQUIRED[sources.claude]\n[sources.zsh]\n[tracker.jira]")?
+    assert c.gap == minutes(60)
+    assert c.pad == minutes(15)
+    assert c.claude == .Some(worklog.integrations.ClaudeConfig { projects_dir: "/home/ada/.claude/projects" })
+    assert c.zsh == .Some(worklog.integrations.ZshConfig { history: "/home/ada/.zsh_history" })
+    assert c.jira == .Some(worklog.integrations.JiraConfig {
+        site: "",
+        email: "",
+        project_keys: [],
+        subtask_types: ["Sub-task"],
+        token_command: [],
+    })
+    let git = parse("$REQUIRED[sources.git]\nroots = [\"/srv\"]\nauthor = \"Ada Example\"")?.git
+    assert git == .Some(worklog.integrations.GitConfig { roots: ["/srv"], author: "Ada Example", max_depth: 3 })
+}
+
+test "a source without its table is off" {
+    let c = parse(REQUIRED)?
+    assert c.git is .None
+    assert c.claude is .None
+    assert c.zsh is .None
+    assert c.jira is .None
+    assert parse(EXAMPLE.replace("[sources.zsh]\nhistory = \"~/.zsh_history\"\n", ""))?.zsh is .None
+}
+
+test "required settings" {
+    assert message("start_date = \"2026-01-01\"") == "config.toml: timezone is required"
+    assert message("timezone = \"Europe/London\"") == "config.toml: start_date is required"
+    assert message_with("[sources.git]") == "config.toml: sources.git.roots is required"
+    assert message_with("[sources.git]\nroots = [\"~/code\"]") == "config.toml: sources.git.author is required"
+    assert message_with("[sources.git]\nroots = []") == "config.toml: sources.git.roots must not be empty"
+    assert message_with("[sources.git]\nroots = [\"~\"]\nauthor = \" \"")
+        == "config.toml: sources.git.author must not be empty"
+}
+
+test "unknown keys and tables are named" {
+    assert message("[sources.git]\nrots = []") == "config.toml: unknown setting sources.git.rots"
+    assert message("timezon = \"x\"") == "config.toml: unknown setting timezon"
+    assert message("[sources.bash]") == "config.toml: unknown setting sources.bash"
+    assert message("[reports]\nx = 1") == "config.toml: unknown setting reports"
+    // These look like known settings when their parts are joined with dots.
+    assert message("\"sources.git\" = 1") == "config.toml: unknown setting \"sources.git\""
+    assert message("[sources]\n\"git.roots\" = 1") == "config.toml: unknown setting sources.\"git.roots\""
+    assert message_with("[sources.git.roots]") == "config.toml: sources.git.roots must be a list of strings"
+}
+
+test "a token in the config is refused without showing it" {
+    let refused = "config.toml: don't put the token in the config; set JIRA_API_TOKEN or tracker.jira.token_command"
+    assert message("[tracker.jira]\ntoken = \"s3cret\"") == refused
+    assert message("token = \"s3cret\"") == refused
+    assert message("[tracker.jira.token]\nvalue = \"s3cret\"") == refused
+}
+
+test "a syntax error gives the line and not its text" {
+    assert message("timezone = \"Europe/London\"\n\n[tracker.jira]\ntoken = s3cret")
+        == "config.toml: line 4 is not valid TOML"
+    assert message("a = 1\ns3cret = 1\ns3cret = 2") == "config.toml: line 3 is not valid TOML"
+}
+
+test "wrong types name the setting and what it must be" {
+    assert message("timezone = 1") == "config.toml: timezone must be a string"
+    assert message_with("gap_minutes = \"60\"") == "config.toml: gap_minutes must be a whole number"
+    assert message_with("pad_minutes = 1.5") == "config.toml: pad_minutes must be a whole number"
+    assert message_with("database = true") == "config.toml: database must be a string"
+    assert message_with("[sources.zsh]\nhistory = []") == "config.toml: sources.zsh.history must be a string"
+    assert message_with("[sources.git]\nroots = \"~/code\"") == "config.toml: sources.git.roots must be a list of strings"
+    assert message_with("[tracker.jira]\nproject_keys = [\"PROJ\", 1]")
+        == "config.toml: tracker.jira.project_keys must be a list of strings"
+    assert message_with("[tracker.jira]\ntoken_command = \"s3cret\"")
+        == "config.toml: tracker.jira.token_command must be a list of strings"
+    assert message("sources = 1") == "config.toml: sources must be a table"
+    assert message("[[sources.zsh]]") == "config.toml: sources.zsh must be a table"
+}
+
+test "numbers must be positive and not absurd" {
+    for name in ["gap_minutes", "pad_minutes"] {
+        assert message_with("$name = 0") == "config.toml: $name must be more than 0"
+        assert message_with("$name = -1") == "config.toml: $name must be more than 0"
+        assert message_with("$name = 525600") == ""
+        assert message_with("$name = 525601") == "config.toml: $name must be at most 525600"
+        assert message_with("$name = 9223372036854775807") == "config.toml: $name must be at most 525600"
+    }
+    let git = "[sources.git]\nroots = [\"/srv\"]\nauthor = \"Ada Example\"\nmax_depth = "
+    assert message_with("${git}0") == "config.toml: sources.git.max_depth must be more than 0"
+    assert message_with("${git}-3") == "config.toml: sources.git.max_depth must be more than 0"
+}
+
+test "a bad date is refused" {
+    let refused = "config.toml: start_date must be a date in quotes, such as \"2026-01-31\""
+    for value in ["\"notadate\"", "\"2026-02-30\"", "\"2026-1-1\"", "\"\"", "2026-01-01", "20260101"] {
+        assert message("timezone = \"Europe/London\"\nstart_date = $value") == refused
+    }
+}
+
+test "only ~ and ~/ are expanded, and paths must be absolute" {
+    let history = "config.toml: sources.zsh.history must start with / or ~/"
+    for path in ["~other/x", "~other", "history", "./history", "", "$$HOME/history"] {
+        assert message_with("[sources.zsh]\nhistory = \"$path\"") == history
+    }
+    assert message_with("database = \"~other/x\"") == "config.toml: database must start with / or ~/"
+    assert message_with("[sources.claude]\nprojects_dir = \"x\"")
+        == "config.toml: sources.claude.projects_dir must start with / or ~/"
+    assert message_with("[sources.git]\nauthor = \"Ada Example\"\nroots = [\"/srv\", \"~other\"]")
+        == "config.toml: sources.git.roots must start with / or ~/"
+    let c = parse("${REQUIRED}database = \"/data/~/a.db\"")?
+    assert c.database == .Some("/data/~/a.db")
+}
+
+test "a home folder is needed only to expand ~" {
+    let absolute = "${REQUIRED}database = \"/data/a.db\""
+    assert parse_config(absolute, "config.toml", "")?.database == .Some("/data/a.db")
+    let r = try parse_config("$REQUIRED[sources.zsh]", "config.toml", "")
+    assert r == .Err(Config.Error {
+        message: "config.toml: sources.zsh.history starts with ~, but HOME is not set to an absolute path",
+    })
+    assert parse_config("${REQUIRED}database = \"~/a.db\"", "config.toml", "/")?.database == .Some("/a.db")
+}
+
+test "SETTINGS describes every key once" {
+    let names = [s.name.clone() for s in SETTINGS]
+    assert names == [
+        "timezone", "start_date", "gap_minutes", "pad_minutes", "database", "sources.git.roots", "sources.git.author",
+        "sources.git.max_depth", "sources.claude.projects_dir", "sources.zsh.history", "tracker.jira.site",
+        "tracker.jira.email", "tracker.jira.project_keys", "tracker.jira.subtask_types", "tracker.jira.token_command",
+    ]
+    for s in SETTINGS {
+        assert !s.doc.is_empty()
+        assert !s.doc.contains("\n")
+    }
+}
+
+test "the matcher needs real project keys" {
+    let needed = "config.toml: tracker.jira.project_keys must be set to recognise tickets, such as [\"PROJ\"]"
+    for text in ["", "[tracker.jira]", "[tracker.jira]\nproject_keys = []",
+        "[tracker.jira]\nproject_keys = [\"PROJ\", \"<your-project-key>\"]"] {
+        assert (try parse("$REQUIRED$text")?.matcher()).err() == .Some(Config.Error { message: needed.clone() })
+    }
+    let bad = parse("$REQUIRED[tracker.jira]\nproject_keys = [\"proj\"]")?
+    assert (try bad.matcher()).err() == .Some(Config.Error {
+        message: "config.toml: tracker.jira.project_keys may only hold keys of capital letters, digits and _, such as \"PROJ\"",
+    })
+}
+
+test "git placeholders are refused before a scan" {
+    let git = "$REQUIRED[sources.git]\n"
+    let roots = parse("${git}roots = [\"/srv\", \"<your-code-folder>\"]\nauthor = \"Ada Example\"")?
+    assert (try roots.check_git()).err() == .Some(Config.Error {
+        message: "config.toml: sources.git.roots still has a placeholder; fill it in",
+    })
+    let author = parse("${git}roots = [\"/srv\"]\nauthor = \"<your-name>\"")?
+    assert (try author.check_git()).err() == .Some(Config.Error {
+        message: "config.toml: sources.git.author still has a placeholder; fill it in",
+    })
+    // An address in angle brackets is a fine pattern for git.
+    parse("${git}roots = [\"/srv\"]\nauthor = \"<ada@example.com>\"")?.check_git()?
+    parse(REQUIRED)?.check_git()?
+}
+
+test "config lookup order" {
+    provide { std.sys.Env.Test } {
+        assert (try config_path(.None)).err() == .Some(Config.Error {
+            message: "can't find the config: HOME is not set to an absolute path; use --config",
+        })
+        std.sys.Env.Test.set("HOME", "/home/ada")
+        assert config_path(.None)?.to_str()? == "/home/ada/.config/worklog/config.toml"
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        assert config_path(.None)?.to_str()? == "/xdg/worklog/config.toml"
+        for ignored in ["", "relative/dir"] {
+            std.sys.Env.Test.set("XDG_CONFIG_HOME", ignored)
+            assert config_path(.None)?.to_str()? == "/home/ada/.config/worklog/config.toml"
+        }
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        assert config_path(.Some(os("my.toml")))?.to_str()? == "my.toml"
+        assert config_path(.Some(odd_path()))?.eq_bytes(odd_path().view_of())
+        assert (try config_path(.Some(os("")))).err() == .Some(Config.Error { message: "--config needs a path" })
+    }
+}
+
+test "database lookup order" {
+    let plain = parse(REQUIRED)?
+    let set = parse("${REQUIRED}database = \"/data/a.db\"")?
+    provide { std.sys.Env.Test } {
+        assert (try database_path(.None, .None)).err() == .Some(Config.Error {
+            message: "can't find the database: HOME is not set to an absolute path; use --db",
+        })
+        assert database_path(.None, .Some(set.clone()))? == "/data/a.db"
+        std.sys.Env.Test.set("HOME", "/home/ada")
+        assert database_path(.None, .None)? == "/home/ada/.local/share/worklog/worklog.db"
+        assert database_path(.None, .Some(plain.clone()))? == "/home/ada/.local/share/worklog/worklog.db"
+        std.sys.Env.Test.set("XDG_DATA_HOME", "relative")
+        assert database_path(.None, .None)? == "/home/ada/.local/share/worklog/worklog.db"
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/xdg")
+        assert database_path(.None, .Some(plain.clone()))? == "/xdg/worklog/worklog.db"
+        assert database_path(.None, .Some(set.clone()))? == "/data/a.db"
+        std.sys.Env.Test.set("WORKLOG_DB", "")
+        assert database_path(.None, .Some(set.clone()))? == "/data/a.db"
+        std.sys.Env.Test.set("WORKLOG_DB", "/env/b.db")
+        assert database_path(.None, .Some(set.clone()))? == "/env/b.db"
+        assert database_path(.Some(os("c.db")), .Some(set.clone()))? == "c.db"
+        assert (try database_path(.Some(os("")), .None)).err() == .Some(Config.Error { message: "--db needs a path" })
+    }
+}
+
+test "a database path that isn't UTF-8 is refused by name" {
+    provide { std.sys.Env.Test } {
+        assert (try database_path(.Some(odd_path()), .None)).err() == .Some(Config.Error {
+            message: "--db is not valid UTF-8: /c/\\xff.toml",
+        })
+        std.sys.Env.Test.set_bytes("WORKLOG_DB", odd_path().view_of())?
+        assert (try database_path(.None, .None)).err() == .Some(Config.Error {
+            message: "WORKLOG_DB is not valid UTF-8: /c/\\xff.toml",
+        })
+    }
+}
+
+test "load_config reads the file and the home folder" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/ada")
+        add_zone("Europe/London")?
+        std.sys.Fs.make_dir_all("/c")?
+        std.sys.write_text("/c/config.toml", EXAMPLE)?
+        let c = load_config(os("/c/config.toml"))?
+        assert c.path == "/c/config.toml"
+        assert c.zsh == .Some(worklog.integrations.ZshConfig { history: "/home/ada/.zsh_history" })
+        assert c.zone()?.day_of(std.time.Timestamp { ns: 0 }).to_str() == "1970-01-01"
+    }
+}
+
+test "a missing config points to init" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        assert (try load_config(os("/c/config.toml"))).err() == .Some(Config.Error {
+            message: "there is no config at /c/config.toml; run `worklog init` to write one",
+        })
+    }
+}
+
+test "a config that can't be read as text" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/c/dir")?
+        std.sys.Fs.write("/c/config.toml", [0xff])?
+        assert (try load_config(os("/c/config.toml"))).err() == .Some(Config.Error {
+            message: "config.toml: the file is not valid UTF-8",
+        })
+        assert (try load_config(os("/c/dir"))).err() == .Some(Config.Error {
+            message: "can't read /c/dir: Is a directory",
+        })
+    }
+}
+
+test "a config path that isn't UTF-8 is not mixed up with one that has U+FFFD" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        add_zone("Europe/London")?
+        std.sys.Fs.make_dir_all("/c")?
+        std.sys.Fs.write_os(odd_path(), std.bytes.of_str("${REQUIRED}gap_minutes = 1"))?
+        std.sys.Fs.write_os(os("/c/\u{fffd}.toml"), std.bytes.of_str("${REQUIRED}gap_minutes = 2"))?
+        let odd = load_config(odd_path())?
+        assert odd.gap == minutes(1)
+        assert odd.path == "/c/\\xff.toml"
+        assert load_config(os("/c/\u{fffd}.toml"))?.gap == minutes(2)
+    }
+}
+
+test "an unknown time zone is refused" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/usr/share/zoneinfo/Europe")?
+        std.sys.write_text("/usr/share/zoneinfo/zone.tab", "# not a zone")?
+        for name in ["Mars/Olympus", "Europe", "../zoneinfo", "zone.tab", ""] {
+            std.sys.write_text("/config.toml", "timezone = \"$name\"\nstart_date = \"2026-01-01\"")?
+            assert (try load_config(os("/config.toml"))).err() == .Some(Config.Error {
+                message: "config.toml: timezone must be the name of a time zone, such as \"Europe/London\"",
+            })
+        }
+    }
+}
+
+/// `MemFs` with one zone that is a link to another.
+priv layer LinkedZone: std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        std.sys.Fs.resolve(if path == "/usr/share/zoneinfo/UTC" { "/usr/share/zoneinfo/Etc/UTC" } else { path })?
+    }
+    ..
+}
+
+test "a zone may be a link to another zone" {
+    provide { std.sys.MemFs, LinkedZone, std.sys.Env.Test } {
+        add_zone("Etc/UTC")?
+        std.sys.write_text("/config.toml", "timezone = \"UTC\"\nstart_date = \"2026-01-01\"")?
+        assert load_config(os("/config.toml"))?.zone_name == "UTC"
+    }
+}

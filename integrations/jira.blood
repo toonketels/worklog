@@ -1,0 +1,13 @@
+namespace worklog.integrations
+
+/// How to recognise Jira tickets and look them up. `site` and `email` are empty when not configured.
+@derive(Eq, Show)
+pub struct JiraConfig {
+    pub site: str
+    pub email: str
+    pub project_keys: Vec<str>
+    /// The issue types whose hours count for their parent.
+    pub subtask_types: Vec<str>
+    /// A program and its arguments that print the API token. Empty when not configured.
+    pub token_command: Vec<str>
+}

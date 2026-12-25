@@ -1,0 +1,8 @@
+namespace worklog.integrations
+
+/// Where shell commands are read from.
+@derive(Eq, Show)
+pub struct ZshConfig {
+    /// The zsh history file.
+    pub history: str
+}

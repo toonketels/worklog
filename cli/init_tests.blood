@@ -1,0 +1,257 @@
+namespace worklog.cli
+
+/// A git whose `user.name` is `name`, or that fails when there is none.
+priv layer GitName(move name: Option<str>): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.program == "git"
+        assert cmd.args == ["config", "user.name"]
+        match name {
+            .Some(n) => std.sys.Output { status: .Code(0), stdout: "$n\n", stderr: "" },
+            .None => std.sys.Output { status: .Code(1), stdout: "", stderr: "" },
+        }
+    }
+    ..
+}
+
+/// A machine without git.
+priv layer NoGit: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        fail std.sys.io(.NotFound, cmd.program)
+    }
+    ..
+}
+
+/// Notes the mode of everything that is created in `/log`, because `MemFs` has no modes.
+priv layer LogModes: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        log("file ${path.display_safe()} $mode ${if how is .CreateNew { "new" } else { "any" }}")?
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } {
+        log("folder ${path.display_safe()} $mode")?
+        std.sys.Fs.create_dir_mode_os(path, mode)?
+    }
+    ..
+}
+
+priv fn log(line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = std.sys.Fs.read_text("/log") ?? ""
+    std.sys.write_text("/log", "$before$line\n")?
+}
+
+/// Fails every write to an open file.
+priv layer FullDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.ENOSPC }, "")
+    }
+    ..
+}
+
+/// `/etc/localtime` as a link to a zone. The link is the text of the file `/link`.
+priv layer LocalTime: std.sys.Fs needs { std.sys.Fs } {
+    fn read_link(path: str) -> str fails { std.sys.IoError } {
+        if path != "/etc/localtime" { fail std.sys.io(.Invalid, path) }
+        std.sys.Fs.read_text("/link") ?? ""
+    }
+    ..
+}
+
+priv fn author_of(c: Config) -> str {
+    match c.git {
+        .Some(git) => git.author.clone(),
+        .None => "",
+    }
+}
+
+test "the starter file has what the system knows" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, GitName(.Some("Ada Example")), std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home/ada")
+        std.sys.Env.Test.set("TZ", "Europe/London")
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 100 * 86_400_000_000_000 })
+        add_zone("Europe/London")?
+        write_starter(os("/home/ada/.config/worklog/config.toml"))?
+        assert std.sys.Fs.read_text("/home/ada/.config/worklog/config.toml")? == STARTER
+        let c = load_config(os("/home/ada/.config/worklog/config.toml"))?
+        assert c.zone_name == "Europe/London"
+        assert c.start_date.to_str() == "1970-03-12"
+        assert c.database is .None
+        assert c.git == .Some(worklog.integrations.GitConfig {
+            roots: ["<your-code-folder>"],
+            author: "Ada Example",
+            max_depth: 3,
+        })
+        assert (try c.check_git()).is_err()
+        assert (try c.matcher()).is_err()
+    }
+}
+
+test "without git, a zone or a name there are placeholders" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, NoGit, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home/ada")
+        write_starter(os("/config.toml"))?
+        let c = load_config(os("/config.toml"))?
+        assert c.zone_name == "<your-time-zone>"
+        assert c.start_date.to_str() == "1969-12-02"
+        assert (try c.zone()).err() == .Some(Config.Error {
+            message: "config.toml: timezone still has a placeholder; fill it in",
+        })
+        assert author_of(c) == "<your-name>"
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, GitName(.None), std.sys.Clock.Test } {
+        write_starter(os("/config.toml"))?
+        assert std.sys.Fs.read_text("/config.toml")?.contains("author = \"<your-name>\"")
+    }
+    // This git succeeds and prints nothing.
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        write_starter(os("/config.toml"))?
+        assert std.sys.Fs.read_text("/config.toml")?.contains("author = \"<your-name>\"")
+    }
+}
+
+test "the author is escaped" {
+    let name = "Ada \"\\\" Example\u{7f}\n[tracker.jira]"
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, GitName(.Some(name.clone())), std.sys.Clock.Test } {
+        std.sys.Env.Test.set("HOME", "/home/ada")
+        write_starter(os("/config.toml"))?
+        assert author_of(load_config(os("/config.toml"))?) == name
+    }
+}
+
+/// The time zone in the starter file for this `TZ` and this link at `/etc/localtime`.
+priv fn starter_zone(tz: str, link: str) -> str
+needs { std.sys.Fs, std.sys.Env, std.sys.Env.TestControl, std.sys.Process, std.sys.Clock }
+fails { std.sys.IoError, Config.Error } {
+    std.sys.Env.Test.set("HOME", "/home/ada")
+    std.sys.Env.Test.set("TZ", tz)
+    std.sys.write_text("/link", link)?
+    std.sys.Fs.remove_tree("/config.toml")?
+    write_starter(os("/config.toml"))?
+    load_config(os("/config.toml"))?.zone_name.clone()
+}
+
+test "the zone comes from TZ, then from the system's link" {
+    provide { std.sys.MemFs, LocalTime, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        add_zone("Europe/London")?
+        add_zone("America/Argentina/Salta")?
+        let london = "/var/db/timezone/zoneinfo/Europe/London"
+        assert starter_zone("America/Argentina/Salta", london)? == "America/Argentina/Salta"
+        assert starter_zone(":America/Argentina/Salta", london)? == "America/Argentina/Salta"
+        assert starter_zone("", london)? == "Europe/London"
+        assert starter_zone("", "../usr/share/zoneinfo/Europe/London")? == "Europe/London"
+        // Not the name of a zone.
+        assert starter_zone("CET-1CEST", london)? == "Europe/London"
+        assert starter_zone("", "/etc/zones/local")? == "<your-time-zone>"
+        assert starter_zone("", "/usr/share/zoneinfo/Mars/Olympus")? == "<your-time-zone>"
+    }
+}
+
+test "only the owner can read the file, from the moment it exists" {
+    provide { std.sys.MemFs, LogModes, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/home/ada")?
+        write_starter(os("/home/ada/.config/worklog/config.toml"))?
+        assert std.sys.Fs.read_text("/log")? == """
+folder /home/ada/.config 448
+folder /home/ada/.config/worklog 448
+file /home/ada/.config/worklog/config.toml 384 new
+
+""".trim_start()
+    }
+}
+
+test "an existing file is never overwritten" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        std.sys.write_text("/config.toml", "mine")?
+        assert (try write_starter(os("/config.toml"))).err() == .Some(Config.Error {
+            message: "/config.toml already exists; `worklog init` never overwrites it",
+        })
+        assert std.sys.Fs.read_text("/config.toml")? == "mine"
+    }
+}
+
+test "a failed write leaves no half-written file" {
+    provide { std.sys.MemFs, FullDisk, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        assert (try write_starter(os("/config.toml"))).err() == .Some(Config.Error {
+            message: "can't write /config.toml: No space left on device",
+        })
+        assert !std.sys.Fs.exists("/config.toml")?
+    }
+}
+
+test "a file in the place of a folder" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Clock.Test } {
+        std.sys.write_text("/file", "x")?
+        assert (try write_starter(os("/file/worklog/config.toml"))).is_err()
+        assert std.sys.Fs.read_text("/file")? == "x"
+    }
+}
+
+test "every setting is in the starter file" {
+    for s in SETTINGS {
+        let key = s.name.split(".")
+        assert STARTER.contains("\n# ${s.doc}\n")
+        assert STARTER.contains("${key[key.len() - 1]} = ")
+    }
+}
+
+/// What `init` writes for Ada in London on 1970-04-11.
+priv const STARTER: str = """
+# Settings for worklog. Fill in every value that has <your-..> in it.
+
+# The name of your time zone, such as "Europe/London". Required.
+timezone = "Europe/London"
+
+# The first day to read from the sources. Required.
+start_date = "1970-03-12"
+
+# A pause of more than this many minutes ends a block of work.
+gap_minutes = 60
+
+# Minutes counted for the work before the first event of a block.
+pad_minutes = 15
+
+# The database file. Without it: $$XDG_DATA_HOME/worklog/worklog.db or ~/.local/share/worklog/worklog.db.
+# database = "~/.local/share/worklog/worklog.db"
+
+# A source is read only when its table is here. Remove [sources.git] to turn git off.
+[sources.git]
+
+# Folders that hold your git repositories. Required for git.
+roots = ["<your-code-folder>"]
+
+# Your name or email address in commits, passed to `git log --author`. Required for git.
+author = "Ada Example"
+
+# How many levels below a root a repository may be.
+max_depth = 3
+
+[sources.claude]
+
+# The folder where Claude Code keeps its projects.
+projects_dir = "~/.claude/projects"
+
+[sources.zsh]
+
+# The zsh history file.
+history = "~/.zsh_history"
+
+# Tickets are recognised by project_keys, so fill those in even if you never look anything up in Jira.
+# Only `worklog jira-sync` needs the rest and an API token. Don't put the token here: set JIRA_API_TOKEN
+# or token_command.
+[tracker.jira]
+
+# The address of your Jira. Needed for jira-sync.
+site = "https://<your-site>.atlassian.net"
+
+# The email address of your Jira account. Needed for jira-sync.
+email = "<your-email>"
+
+# The keys your tickets start with, such as "PROJ". Needed to recognise tickets.
+project_keys = ["<your-project-key>"]
+
+# Issue types whose hours can be added to their parent.
+subtask_types = ["Sub-task"]
+
+# A program and its arguments that print the API token. Used when JIRA_API_TOKEN is not set.
+# token_command = ["security", "find-generic-password", "-s", "worklog-jira", "-w"]
+
+""".trim_start()

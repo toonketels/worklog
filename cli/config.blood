@@ -1,0 +1,426 @@
+namespace worklog.cli
+
+/// The user's settings, checked, with every path absolute. A source is off when it is `.None`.
+@derive(Eq, Show)
+pub struct Config {
+    /// The config file, as messages show it.
+    pub path: str
+    pub zone_name: str
+    /// The first day to read from the sources.
+    pub start_date: worklog.core.Day
+    /// A longer pause than this ends a block.
+    pub gap: std.time.Duration
+    /// Time counted before the first event of a block.
+    pub pad: std.time.Duration
+    pub database: Option<str>
+    pub git: Option<worklog.integrations.GitConfig>
+    pub claude: Option<worklog.integrations.ClaudeConfig>
+    pub zsh: Option<worklog.integrations.ZshConfig>
+    pub jira: Option<worklog.integrations.JiraConfig>
+}
+
+/// Why the settings can't be used, in words for the user. It never quotes a value from the file, which could be a secret.
+@derive(Eq, Show)
+pub struct Config.Error {
+    pub message: str
+}
+
+/// A key of the config file.
+pub struct Setting {
+    /// The name with its tables, `sources.git.roots`.
+    pub name: str
+    /// The value when it is left out, as TOML. Empty when there is none; `doc` then says whether it is required.
+    pub default: str
+    /// One line for the user.
+    pub doc: str
+}
+
+/// Every key the config file can have, in the order of the starter file.
+pub const SETTINGS: [Setting; 15] = [
+    Setting {
+        name: "timezone",
+        default: "",
+        doc: "The name of your time zone, such as \"Europe/London\". Required.",
+    },
+    Setting { name: "start_date", default: "", doc: "The first day to read from the sources. Required." },
+    Setting {
+        name: "gap_minutes",
+        default: "60",
+        doc: "A pause of more than this many minutes ends a block of work.",
+    },
+    Setting {
+        name: "pad_minutes",
+        default: "15",
+        doc: "Minutes counted for the work before the first event of a block.",
+    },
+    Setting {
+        name: "database",
+        default: "",
+        doc: "The database file. Without it: $$XDG_DATA_HOME/worklog/worklog.db or ~/.local/share/worklog/worklog.db.",
+    },
+    Setting {
+        name: "sources.git.roots",
+        default: "",
+        doc: "Folders that hold your git repositories. Required for git.",
+    },
+    Setting {
+        name: "sources.git.author",
+        default: "",
+        doc: "Your name or email address in commits, passed to `git log --author`. Required for git.",
+    },
+    Setting {
+        name: "sources.git.max_depth",
+        default: "3",
+        doc: "How many levels below a root a repository may be.",
+    },
+    Setting {
+        name: "sources.claude.projects_dir",
+        default: "\"~/.claude/projects\"",
+        doc: "The folder where Claude Code keeps its projects.",
+    },
+    Setting { name: "sources.zsh.history", default: "\"~/.zsh_history\"", doc: "The zsh history file." },
+    Setting {
+        name: "tracker.jira.site",
+        default: "",
+        doc: "The address of your Jira. Needed for jira-sync.",
+    },
+    Setting {
+        name: "tracker.jira.email",
+        default: "",
+        doc: "The email address of your Jira account. Needed for jira-sync.",
+    },
+    Setting {
+        name: "tracker.jira.project_keys",
+        default: "",
+        doc: "The keys your tickets start with, such as \"PROJ\". Needed to recognise tickets.",
+    },
+    Setting {
+        name: "tracker.jira.subtask_types",
+        default: "[\"Sub-task\"]",
+        doc: "Issue types whose hours can be added to their parent.",
+    },
+    Setting {
+        name: "tracker.jira.token_command",
+        default: "",
+        doc: "A program and its arguments that print the API token. Used when JIRA_API_TOKEN is not set.",
+    },
+]
+
+/// A year. Without a limit, adding the minutes to a time could overflow.
+priv const MAX_MINUTES: i64 = 525_600
+
+priv const NANOS_PER_MINUTE: i64 = 60_000_000_000
+
+/// A parsed file whose keys are all known.
+priv struct Document {
+    path: str
+    /// The folder that `~` stands for. Not an absolute path when it isn't known.
+    home: str
+    root: toml.Value
+}
+
+/// Reads the settings in `text`, the config file at `path`. `home` is what `~` stands for; it may be
+/// empty when no path needs it. Whether the time zone exists is for `load_config` to check.
+pub fn parse_config(text: str, path: str, home: str) -> Config fails { Config.Error } {
+    let root = try { toml.parse(text)? } catch {
+        // The parser's own message could quote the text.
+        toml.Error { line, .. } => fail error_in(path, "line $line is not valid TOML"),
+    }
+    let d = Document { path: path.clone(), home: home.clone(), root }
+    check_keys(d, d.root, [])?
+    Config {
+        path: path.clone(),
+        zone_name: required(d, "timezone", text_of(d, "timezone")?)?,
+        start_date: date_of(d, "start_date")?,
+        gap: minutes_of(d, "gap_minutes")?,
+        pad: minutes_of(d, "pad_minutes")?,
+        database: path_of(d, "database")?,
+        git: git_of(d)?,
+        claude: claude_of(d)?,
+        zsh: zsh_of(d)?,
+        jira: jira_of(d)?,
+    }
+}
+
+/// Reads and checks the config file at `path`.
+pub fn load_config(path: std.path.OsPath) -> Config needs { std.sys.Fs, std.sys.Env } fails { Config.Error } {
+    let shown = path.display_safe()
+    let text = try { std.sys.Fs.read_text_os(path)? } catch {
+        std.sys.IoError { kind, .. } if kind is .NotFound => fail Config.Error {
+            message: "there is no config at $shown; run `worklog init` to write one",
+        },
+        std.sys.IoError { kind, .. } => fail Config.Error { message: "can't read $shown: ${kind.message()}" },
+        std.Malformed { .. } => fail error_in(shown, "the file is not valid UTF-8"),
+    }
+    let home = match env_folder("HOME") {
+        .Some(folder) => folder.to_str() ?? "",
+        .None => "",
+    }
+    let c = parse_config(text, shown, home)?
+    // Commands that don't need the zone work before the placeholder is filled in.
+    if !has_placeholder(c.zone_name) { let _ = c.zone()? }
+    c
+}
+
+/// The user's time zone.
+pub fn Config.zone(c: Config) -> worklog.core.Zone needs { std.sys.Fs } fails { Config.Error } {
+    if has_placeholder(c.zone_name) { fail unfilled(c.path, "timezone") }
+    let .Some(zone) = load_zone(c.zone_name) else {
+        fail error_in(c.path, "timezone must be the name of a time zone, such as \"Europe/London\"")
+    }
+    zone
+}
+
+/// The matcher for the configured project keys.
+pub fn Config.matcher(c: Config) -> worklog.core.TicketMatcher fails { Config.Error } {
+    let keys = match c.jira {
+        .Some(jira) => jira.project_keys.clone(),
+        .None => [],
+    }
+    let missing = error_in(c.path, "tracker.jira.project_keys must be set to recognise tickets, such as [\"PROJ\"]")
+    if keys.any({ key => has_placeholder(key) }) { fail missing }
+    try { worklog.core.TicketMatcher.new(keys)? } catch {
+        worklog.core.TicketMatcher.Error.NoKeys => fail missing,
+        worklog.core.TicketMatcher.Error.BadKey(_) => fail error_in(
+            c.path,
+            "tracker.jira.project_keys may only hold keys of capital letters, digits and _, such as \"PROJ\"",
+        ),
+    }
+}
+
+/// Fails when a git setting still has its placeholder. For commands to call before they scan.
+pub fn Config.check_git(c: Config) fails { Config.Error } {
+    let .Some(git) = c.git else { return }
+    if git.roots.any({ root => has_placeholder(root) }) { fail unfilled(c.path, "sources.git.roots") }
+    if has_placeholder(git.author) { fail unfilled(c.path, "sources.git.author") }
+}
+
+/// Where the config file is: `flag`, else in the user's config folder.
+pub fn config_path(flag: Option<std.path.OsPath>) -> std.path.OsPath needs { std.sys.Env } fails { Config.Error } {
+    if flag is .Some(path) {
+        if path.is_empty() { fail Config.Error { message: "--config needs a path" } }
+        return path.clone()
+    }
+    let .Some(folder) = user_folder("XDG_CONFIG_HOME", ".config") else {
+        fail Config.Error { message: "can't find the config: HOME is not set to an absolute path; use --config" }
+    }
+    folder.join_str("worklog/config.toml")
+}
+
+/// Where the database is: `flag`, else `WORKLOG_DB`, else the config, else in the user's data folder.
+pub fn database_path(flag: Option<std.path.OsPath>, c: Option<Config>) -> str
+needs { std.sys.Env } fails { Config.Error } {
+    if flag is .Some(path) {
+        if path.is_empty() { fail Config.Error { message: "--db needs a path" } }
+        return utf8("--db", path)?
+    }
+    if env_path("WORKLOG_DB") is .Some(path) { return utf8("WORKLOG_DB", path)? }
+    if c is .Some(config) {
+        if config.database is .Some(path) { return path.clone() }
+    }
+    let .Some(folder) = user_folder("XDG_DATA_HOME", ".local/share") else {
+        fail Config.Error { message: "can't find the database: HOME is not set to an absolute path; use --db" }
+    }
+    utf8("the database path", folder.join_str("worklog/worklog.db"))?
+}
+
+/// The zone called `name`, if the system has it.
+priv fn load_zone(name: str) -> Option<worklog.core.Zone> needs { std.sys.Fs } {
+    if !time.is_valid_zone_name(name) { return .None }
+    let tz: Option<time.TimeZone> = try {
+        // `time` refuses a zone that is a link to another one, so follow the link first.
+        let file = std.sys.Fs.resolve(std.path.join(time.DEFAULT_ZONEINFO_DIR, name))?
+        time.load_from_dir(std.path.parent(file)?, std.path.file_name(file)?)?
+    }.ok()
+    tz.map { move tz => worklog.core.Zone.of(move tz) }
+}
+
+/// The value of an environment variable. An empty one counts as not set.
+priv fn env_path(name: str) -> Option<std.path.OsPath> needs { std.sys.Env } {
+    let .Some(value) = std.sys.Env.var_bytes(name) else { return .None }
+    if value.is_empty() { return .None }
+    .Some(std.path.OsPath.from_bytes(value.view_of()))
+}
+
+/// The folder in an environment variable. The XDG specification says to ignore a relative one.
+priv fn env_folder(name: str) -> Option<std.path.OsPath> needs { std.sys.Env } {
+    let .Some(path) = env_path(name) else { return .None }
+    if path.is_absolute() { .Some(path.clone()) } else { .None }
+}
+
+/// The folder in the variable `xdg`, else `below_home` in the home folder.
+priv fn user_folder(xdg: str, below_home: str) -> Option<std.path.OsPath> needs { std.sys.Env } {
+    if env_folder(xdg) is .Some(folder) { return .Some(folder.clone()) }
+    let .Some(home) = env_folder("HOME") else { return .None }
+    .Some(home.join_str(below_home))
+}
+
+priv fn utf8(what: str, path: std.path.OsPath) -> str fails { Config.Error } {
+    try { path.to_str()? } catch {
+        std.Malformed { .. } => fail Config.Error { message: "$what is not valid UTF-8: ${path.display_safe()}" },
+    }
+}
+
+/// An error about the config at `path`. It starts with the name of the file.
+priv fn error_in(path: str, what: str) -> Config.Error {
+    Config.Error { message: "${std.path.file_name(path) ?? path}: $what" }
+}
+
+priv fn unfilled(path: str, name: str) -> Config.Error {
+    error_in(path, "$name still has a placeholder; fill it in")
+}
+
+/// Whether `value` still has a placeholder from the starter file, such as `<your-site>`.
+priv fn has_placeholder(value: str) -> bool {
+    value.contains("<your-")
+}
+
+/// Refuses keys below `parents` that are not in `SETTINGS`.
+priv fn check_keys(d: Document, table: toml.Value, parents: Vec<str>) fails { Config.Error } {
+    let .Table(entries) = table else { return }
+    for entry in entries {
+        let keys = parents.clone()
+        keys.push(entry.key.clone())
+        // A quoted key can have a dot in it, and must not pass for two keys.
+        let bare = toml.is_valid_bare_key(entry.key)
+        let name = std.text.join(keys, ".")
+        if bare && SETTINGS.any({ s => s.name == name }) { continue }
+        if bare && SETTINGS.any({ s => s.name.starts_with("$name.") }) {
+            if !(entry.value is .Table(_)) { fail error_in(d.path, "$name must be a table") }
+            check_keys(d, entry.value, keys)?
+            continue
+        }
+        if entry.key == "token" {
+            fail error_in(
+                d.path,
+                "don't put the token in the config; set JIRA_API_TOKEN or tracker.jira.token_command",
+            )
+        }
+        let shown = std.bytes.Bytes.new()
+        toml.write_toml_key_path(mut shown, keys)
+        fail error_in(d.path, "unknown setting ${shown.into_str_lossy()}")
+    }
+}
+
+priv fn find(d: Document, name: str) -> Option<toml.Value> {
+    d.root.clone().select(name.split("."))
+}
+
+/// The value of a setting, or its default.
+priv fn value_of(d: Document, name: str) -> Option<toml.Value> {
+    if find(d, name) is .Some(value) { return .Some(value.clone()) }
+    for s in SETTINGS {
+        if s.name == name && !s.default.is_empty() {
+            let line = toml.parse("default = ${s.default}") ?? toml.Value.Table([])
+            return line.get("default")
+        }
+    }
+    .None
+}
+
+priv fn required<T>(d: Document, name: str, move value: Option<T>) -> T fails { Config.Error } {
+    match move value {
+        .Some(v) => v,
+        .None => fail error_in(d.path, "$name is required"),
+    }
+}
+
+priv fn text_of(d: Document, name: str) -> Option<str> fails { Config.Error } {
+    match value_of(d, name) {
+        .None => .None,
+        .Some(value) => {
+            let .Str(text) = value else { fail error_in(d.path, "$name must be a string") }
+            .Some(text.clone())
+        },
+    }
+}
+
+priv fn texts_of(d: Document, name: str) -> Option<Vec<str>> fails { Config.Error } {
+    let .Some(value) = value_of(d, name) else { return .None }
+    let wrong = error_in(d.path, "$name must be a list of strings")
+    let .Array(items) = value else { fail wrong }
+    let texts: Vec<str> = []
+    for item in items {
+        let .Str(text) = item else { fail wrong }
+        texts.push(text.clone())
+    }
+    .Some(texts)
+}
+
+/// A setting with a default that is a whole number above 0.
+priv fn count_of(d: Document, name: str) -> i64 fails { Config.Error } {
+    let value = required(d, name, value_of(d, name))?
+    let .Int(n) = value else { fail error_in(d.path, "$name must be a whole number") }
+    if n <= 0 { fail error_in(d.path, "$name must be more than 0") }
+    n
+}
+
+priv fn minutes_of(d: Document, name: str) -> std.time.Duration fails { Config.Error } {
+    let n = count_of(d, name)?
+    if n > MAX_MINUTES { fail error_in(d.path, "$name must be at most $MAX_MINUTES") }
+    std.time.Duration { ns: n * NANOS_PER_MINUTE }
+}
+
+priv fn date_of(d: Document, name: str) -> worklog.core.Day fails { Config.Error } {
+    let wrong = error_in(d.path, "$name must be a date in quotes, such as \"2026-01-31\"")
+    let .Str(text) = required(d, name, value_of(d, name))? else { fail wrong }
+    try { worklog.core.Day.parse(text)? } catch { std.Malformed { .. } => fail wrong }
+}
+
+priv fn path_of(d: Document, name: str) -> Option<str> fails { Config.Error } {
+    match text_of(d, name)? {
+        .Some(text) => .Some(expand(d, name, text)?),
+        .None => .None,
+    }
+}
+
+/// `text` as an absolute path. Only `~` and `~/` stand for the home folder.
+priv fn expand(d: Document, name: str, text: str) -> str fails { Config.Error } {
+    if std.path.is_abs(text) { return text.clone() }
+    if text != "~" && !text.starts_with("~/") { fail error_in(d.path, "$name must start with / or ~/") }
+    if !std.path.is_abs(d.home) {
+        fail error_in(d.path, "$name starts with ~, but HOME is not set to an absolute path")
+    }
+    if text == "~" { return d.home.clone() }
+    // Not `std.path.join`, which would take `~//x` for `/x`.
+    let home = std.text.strip_suffix(d.home, "/") ?? d.home.clone()
+    "$home${text[1..text.len()]}"
+}
+
+priv fn git_of(d: Document) -> Option<worklog.integrations.GitConfig> fails { Config.Error } {
+    if find(d, "sources.git") is .None { return .None }
+    let roots: Vec<str> = []
+    for root in required(d, "sources.git.roots", texts_of(d, "sources.git.roots")?)? {
+        // The starter file must parse, so its placeholder is left for `check_git`.
+        roots.push(if has_placeholder(root) { root.clone() } else { expand(d, "sources.git.roots", root)? })
+    }
+    if roots.is_empty() { fail error_in(d.path, "sources.git.roots must not be empty") }
+    let author = required(d, "sources.git.author", text_of(d, "sources.git.author")?)?
+    // Git would take it as everyone's commits.
+    if author.trim().is_empty() { fail error_in(d.path, "sources.git.author must not be empty") }
+    let max_depth = count_of(d, "sources.git.max_depth")?.to_u64()
+    .Some(worklog.integrations.GitConfig { roots, author, max_depth })
+}
+
+priv fn claude_of(d: Document) -> Option<worklog.integrations.ClaudeConfig> fails { Config.Error } {
+    if find(d, "sources.claude") is .None { return .None }
+    let name = "sources.claude.projects_dir"
+    .Some(worklog.integrations.ClaudeConfig { projects_dir: required(d, name, path_of(d, name)?)? })
+}
+
+priv fn zsh_of(d: Document) -> Option<worklog.integrations.ZshConfig> fails { Config.Error } {
+    if find(d, "sources.zsh") is .None { return .None }
+    let name = "sources.zsh.history"
+    .Some(worklog.integrations.ZshConfig { history: required(d, name, path_of(d, name)?)? })
+}
+
+priv fn jira_of(d: Document) -> Option<worklog.integrations.JiraConfig> fails { Config.Error } {
+    if find(d, "tracker.jira") is .None { return .None }
+    .Some(worklog.integrations.JiraConfig {
+        site: text_of(d, "tracker.jira.site")? ?? "",
+        email: text_of(d, "tracker.jira.email")? ?? "",
+        project_keys: texts_of(d, "tracker.jira.project_keys")? ?? [],
+        subtask_types: texts_of(d, "tracker.jira.subtask_types")? ?? [],
+        token_command: texts_of(d, "tracker.jira.token_command")? ?? [],
+    })
+}

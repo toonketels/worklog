@@ -1,0 +1,12 @@
+namespace worklog.integrations
+
+/// Where git commits are read from, and whose.
+@derive(Eq, Show)
+pub struct GitConfig {
+    /// Folders that hold repositories.
+    pub roots: Vec<str>
+    /// Passed to `git log --author`.
+    pub author: str
+    /// How many levels below a root a repository may be.
+    pub max_depth: u64
+}

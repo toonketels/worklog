@@ -1,0 +1,7 @@
+namespace worklog.integrations
+
+/// Where Claude Code prompts are read from.
+@derive(Eq, Show)
+pub struct ClaudeConfig {
+    pub projects_dir: str
+}
