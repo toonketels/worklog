@@ -1,0 +1,126 @@
+namespace worklog.core
+
+priv fn load(name: str) -> Zone needs { std.sys.Fs } fails { time.TzError, std.sys.IoError } {
+    Zone.of(time.load_system(name)?)
+}
+
+priv fn at(text: str) -> std.time.Timestamp fails { std.Malformed } {
+    std.time.parse_rfc3339(text)?
+}
+
+/// The instant one millisecond before `t`.
+priv fn just_before(t: std.time.Timestamp) -> std.time.Timestamp {
+    std.time.Timestamp { ns: t.ns - 1_000_000 }
+}
+
+priv fn day_hours(z: Zone, day: str) -> i64 fails { std.Malformed } {
+    let first = Day.parse(day)?
+    let span = std.time.between(z.start_of(first), z.start_of(first.add_days(1)))
+    span.ns / 3_600_000_000_000
+}
+
+/// Checks that `day` starts at `start` in `z`, and that the millisecond before is the previous day.
+priv fn assert_starts(z: Zone, day: str, start: str) fails { std.Malformed } {
+    let d = Day.parse(day)?
+    let t = z.start_of(d)
+    assert format_ts(t) == start
+    assert z.day_of(t) == d
+    assert z.day_of(just_before(t)) == d.add_days(-1)
+}
+
+test "days have 23, 24 and 25 hours in Berlin" {
+    provide { std.sys.SystemFs } {
+        let z = load("Europe/Berlin")?
+        assert day_hours(z, "2026-03-29")? == 23
+        assert day_hours(z, "2026-05-04")? == 24
+        assert day_hours(z, "2026-10-25")? == 25
+    }
+}
+
+test "a day whose midnight is skipped starts when the clock jumps" {
+    provide { std.sys.SystemFs } {
+        assert_starts(load("Africa/Cairo")?, "2026-04-24", "2026-04-23T22:00:00.000Z")?
+    }
+}
+
+test "a day starts at the jump when the skipped hour began the evening before" {
+    provide { std.sys.SystemFs } {
+        // Toronto went from 23:30 to 00:30.
+        assert_starts(load("America/Toronto")?, "1919-03-31", "1919-03-31T04:30:00.000Z")?
+    }
+}
+
+test "a day whose midnight happens twice starts at the first one" {
+    provide { std.sys.SystemFs } {
+        let z = load("America/Havana")?
+        assert_starts(z, "2025-11-02", "2025-11-02T04:00:00.000Z")?
+        assert day_hours(z, "2025-11-02")? == 25
+    }
+}
+
+test "a skipped calendar day starts where the next one does" {
+    provide { std.sys.SystemFs } {
+        let z = load("Pacific/Apia")?
+        let skipped = Day.parse("2011-12-30")?
+        assert format_ts(z.start_of(skipped)) == "2011-12-30T10:00:00.000Z"
+        assert z.start_of(skipped.add_days(1)) == z.start_of(skipped)
+    }
+}
+
+test "days and times are floored, also before 1970" {
+    provide { std.sys.SystemFs } {
+        let z = load("Europe/Berlin")?
+        let late = at("1969-07-19T22:59:59.999999999Z")?
+        assert z.day_of(late).to_str() == "1969-07-19"
+        assert z.hhmm(late) == "23:59"
+        let midnight = at("1969-07-19T23:00:00Z")?
+        assert z.day_of(midnight).to_str() == "1969-07-20"
+        assert z.hhmm(midnight) == "00:00"
+        assert z.start_of(Day.parse("1969-07-20")?) == midnight
+    }
+}
+
+test "times print on the local clock, without seconds" {
+    provide { std.sys.SystemFs } {
+        let z = load("Europe/Berlin")?
+        assert z.hhmm(at("2026-05-04T07:05:59.999Z")?) == "09:05"
+        assert z.hhmm(at("2026-12-04T23:00:00Z")?) == "00:00"
+    }
+}
+
+test "since_text is the start of the day with its offset" {
+    provide { std.sys.SystemFs } {
+        let cases = [
+            ("Europe/Berlin", "2026-05-01", "2026-05-01T00:00+02:00"),
+            ("Africa/Cairo", "2026-04-24", "2026-04-24T01:00+03:00"),
+            ("America/Havana", "2025-11-02", "2025-11-02T00:00-04:00"),
+            ("Asia/Kathmandu", "1986-01-01", "1986-01-01T00:15+05:45"),
+            // Before standard time, offsets had seconds.
+            ("Europe/Berlin", "1890-01-01", "1890-01-01T00:00+00:53:28"),
+            ("UTC", "2026-05-01", "2026-05-01T00:00Z"),
+        ]
+        for c in cases {
+            assert load(c.0)?.since_text(Day.parse(c.1)?) == c.2
+        }
+    }
+}
+
+test "every day starts after the previous one ends" {
+    provide { std.sys.SystemFs } {
+        let zones = [
+            load("Europe/Berlin")?,
+            load("Africa/Cairo")?,
+            load("America/Sao_Paulo")?,
+            load("America/Havana")?,
+            load("Asia/Kathmandu")?,
+        ]
+        let first = Day.parse("1970-01-01")?
+        let count = std.time.days_from_civil(std.time.parse_date("2100-01-01")?).to_u64()
+        verify.property(seed: 12, trials: 2000) { mut t =>
+            let d = first.add_days(t.pick(count).to_i64())
+            let z = zones[t.pick(zones.len())]
+            let start = z.start_of(d)
+            z.day_of(start) == d && z.day_of(just_before(start)) == d.add_days(-1)
+        }
+    }
+}

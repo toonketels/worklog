@@ -1,0 +1,75 @@
+namespace worklog.core
+
+priv const NANOS_PER_SECOND: i64 = 1_000_000_000
+
+priv const SECONDS_PER_DAY: i64 = 86_400
+
+/// A time zone, to tell which local day and time an instant falls on.
+pub struct Zone {
+    priv tz: time.TimeZone
+}
+
+pub fn Zone.of(move tz: time.TimeZone) -> Zone {
+    Zone { tz }
+}
+
+/// The local day `at` falls on.
+pub fn Zone.day_of(z: Zone, at: std.time.Timestamp) -> Day {
+    Day { n: std.time.days_from_civil(z.tz.date_time_at(at).date) }
+}
+
+/// The first instant of the local day. It is after midnight when the clock skips midnight.
+pub fn Zone.start_of(z: Zone, day: Day) -> std.time.Timestamp {
+    // Midnight on the local clock, counted as if it were UTC.
+    let midnight = day.n * SECONDS_PER_DAY
+    let secs = match z.tz.resolve_local(midnight) {
+        .Unique(info) => midnight - info.offset_secs.to_i64(),
+        .Ambiguous { earlier, .. } => midnight - earlier.offset_secs.to_i64(),
+        .Gap { before, after, .. } => z.first_second_off(
+            before.offset_secs,
+            midnight - after.offset_secs.to_i64(),
+            midnight - before.offset_secs.to_i64(),
+        ),
+    }
+    std.time.Timestamp { ns: secs * NANOS_PER_SECOND }
+}
+
+/// The time on the local clock, `09:05`.
+pub fn Zone.hhmm(z: Zone, at: std.time.Timestamp) -> str {
+    std.time.format_civil(z.tz.date_time_at(at), "%H:%M")
+}
+
+/// The start of the day with its offset, `2026-05-01T00:00+02:00`, as `git log --since` reads it.
+pub fn Zone.since_text(z: Zone, day: Day) -> str {
+    let start = z.start_of(day)
+    let offset = z.tz.offset_at_timestamp(start).offset_secs.to_i64()
+    let local = std.time.at_offset(start, offset)
+    let zone = if offset == 0 {
+        "Z"
+    } else {
+        let sign = if offset < 0 { "-" } else { "+" }
+        let length = std.time.at_offset(std.time.Timestamp { ns: 0 }, offset.abs())
+        "$sign${short_time(length.time)}"
+    }
+    "${std.time.format_date(local.date)}T${short_time(local.time)}$zone"
+}
+
+/// The first second in `(low, high]` at which the offset is no longer `offset`. `resolve_local` tells
+/// that the clock jumped, not when, and a jump can begin before the midnight it skips.
+priv fn Zone.first_second_off(z: Zone, offset: i32, low: i64, high: i64) -> i64 {
+    loop (from = low, to = high) {
+        if to - from <= 1 { break to }
+        let mid = from + (to - from) / 2
+        if z.tz.offset_at(mid).offset_secs == offset {
+            continue(mid, to)
+        } else {
+            continue(from, mid)
+        }
+    }
+}
+
+/// `HH:MM`, with seconds only when there are any.
+priv fn short_time(t: std.time.TimeOfDay) -> str {
+    let full = std.time.format_time(t)
+    if t.second == 0 { full[0..5].clone() } else { full }
+}
