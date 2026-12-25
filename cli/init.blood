@@ -96,15 +96,13 @@ priv fn starter(found: Found) -> str {
     let out = "# Settings for worklog. Fill in every value that has <your-..> in it.\n\n"
     let current = ""
     for s in SETTINGS {
-        let (table, key) = match (try std.text.rsplit_once(s.name, ".")) {
-            .Ok(parts) => (parts.before.clone(), parts.after.clone()),
-            .Err(_) => ("", s.name.clone()),
-        }
+        let (table, key) = split_name(s)
         if table != current {
             out.push("${table_comment(table)}[$table]\n\n")
             current = table
         }
-        out.push("# ${s.doc}\n${assignment(s, key, found)}\n\n")
+        let note = if s.required == .Never { "" } else { " Required." }
+        out.push("# ${s.doc}$note\n${assignment(s, key, found)}\n\n")
     }
     "${out.trim_end()}\n"
 }

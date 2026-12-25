@@ -1,0 +1,134 @@
+namespace worklog.cli
+
+// The first line of each doc comment is what the parser's own help and the pages of help.blood show.
+
+/// Hours per ticket, worked out from the traces your work leaves
+@derive(cli.Command)
+pub struct Args {
+    pub global: Global
+    pub command: Cli
+}
+
+/// The options that every command takes.
+@derive(cli.Command)
+pub struct Global {
+    /// Use this config file
+    @cli.Command(value_name: "PATH", complete: "files")
+    pub config: Option<std.path.OsPath>
+    /// Use this database file
+    @cli.Command(value_name: "PATH", complete: "files")
+    pub db: Option<std.path.OsPath>
+    /// Print without colours
+    pub no_color: bool
+}
+
+@derive(cli.Command)
+pub enum Cli {
+    /// Write a starter config
+    Init
+    /// Read new events and decide about undecided ones
+    Update {
+        /// First day to read; default: start_date in the config
+        @cli.Command(value_name: "DATE", complete: "none")
+        from: Option<str>
+    }
+    /// Read events from git, Claude Code and zsh
+    Ingest {
+        /// Read only this source: git, claude or zsh; default: every source in the config
+        @cli.Command(value_name: "NAME", complete: "git claude zsh")
+        source: Option<str>
+        /// First day to read; default: start_date in the config
+        @cli.Command(value_name: "DATE", complete: "none")
+        from: Option<str>
+    }
+    /// Decide by rules which tickets events are for
+    Attribute {
+        /// Remove every automatic decision and start again
+        all: bool
+    }
+    /// Work out the time intervals from the events
+    Compute
+    /// Decide yourself about unclear blocks of work
+    Resolve {
+        /// First day; default: start_date in the config
+        @cli.Command(value_name: "DATE", complete: "none")
+        from: Option<str>
+        /// Last day; default: today
+        @cli.Command(value_name: "DATE", complete: "none")
+        to: Option<str>
+    }
+    /// Look up ticket titles and parents in Jira
+    JiraSync {
+        /// Ask again about missing tickets and stored parents too
+        refresh: bool
+    }
+    /// Show the hours per ticket
+    Report {
+        /// First day; default: start_date in the config
+        @cli.Command(value_name: "DATE", complete: "none")
+        from: Option<str>
+        /// Last day; default: today
+        @cli.Command(value_name: "DATE", complete: "none")
+        to: Option<str>
+        /// Make one row per story, or per value of this label key
+        @cli.Command(value_name: "story|KEY", complete: "story")
+        group_by: Option<str>
+        /// Print CSV
+        csv: bool
+        /// One line per day; not together with --totals
+        by_day: bool
+        /// One line per ticket or group for all days together, with its share
+        totals: bool
+        /// Keep only tickets with this label; when repeated, tickets with all of them
+        @cli.Command(value_name: "KEY[=VALUE]", complete: "none")
+        filter: Vec<str>
+        /// Leave out tickets with this label; when repeated, tickets with any of them
+        @cli.Command(value_name: "KEY[=VALUE]", complete: "none")
+        exclude: Vec<str>
+    }
+    /// Give tickets labels to group reports by
+    Label {
+        /// `add TICKET KEY=VALUE ..`, `rm TICKET KEY[=VALUE] ..`, or nothing to list all labels
+        @cli.Command(positional: true, complete: "add rm")
+        words: Vec<str>
+    }
+    /// Show what the hours of a day are based on
+    Explain {
+        /// The day to explain
+        @cli.Command(positional: true, complete: "none")
+        day: str
+        /// Show every interval, not just the events that decide
+        full: bool
+        /// Show only this ticket in the blocks; the summary and suggestions stay for the whole day
+        @cli.Command(value_name: "KEY", complete: "none")
+        ticket: Option<str>
+    }
+    /// Tell about the database
+    Db { command: DbCommand }
+    /// Explain worklog, a command or a topic
+    Help {
+        /// A command, or one of: recipes, model, config, agents
+        @cli.Command(positional: true, complete: "init update ingest attribute compute resolve jira-sync report label explain db help completion recipes model config agents")
+        topic: Vec<str>
+    }
+    /// Print a script for tab completion
+    Completion {
+        /// The shell it is for
+        @cli.Command(positional: true)
+        shell: Shell
+    }
+}
+
+@derive(Copy, cli.Command)
+pub enum DbCommand {
+    /// Print where the database is
+    Path
+}
+
+/// A shell that `completion` has a script for.
+@derive(Copy, Eq, cli.Value)
+pub enum Shell {
+    Zsh
+    Bash
+    Fish
+}

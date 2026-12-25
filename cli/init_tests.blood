@@ -187,9 +187,10 @@ test "a file in the place of a folder" {
 
 test "every setting is in the starter file" {
     for s in SETTINGS {
-        let key = s.name.split(".")
-        assert STARTER.contains("\n# ${s.doc}\n")
-        assert STARTER.contains("${key[key.len() - 1]} = ")
+        let (_, key) = split_name(s)
+        let comment = if s.required == .Never { s.doc.clone() } else { "${s.doc} Required." }
+        assert STARTER.contains("\n# $comment\n")
+        assert STARTER.contains("$key = ")
     }
 }
 
@@ -200,7 +201,7 @@ priv const STARTER: str = """
 # The name of your time zone, such as "Europe/London". Required.
 timezone = "Europe/London"
 
-# The first day to read from the sources. Required.
+# The first day to read from the sources, in quotes: "YYYY-MM-DD". Required.
 start_date = "1970-03-12"
 
 # A pause of more than this many minutes ends a block of work.
@@ -209,16 +210,16 @@ gap_minutes = 60
 # Minutes counted for the work before the first event of a block.
 pad_minutes = 15
 
-# The database file. Without it: $$XDG_DATA_HOME/worklog/worklog.db or ~/.local/share/worklog/worklog.db.
+# The database file. The path starts with / or ~/. Without it: $$XDG_DATA_HOME/worklog/worklog.db or ~/.local/share/worklog/worklog.db.
 # database = "~/.local/share/worklog/worklog.db"
 
 # A source is read only when its table is here. Remove [sources.git] to turn git off.
 [sources.git]
 
-# Folders that hold your git repositories. Required for git.
+# A list of the folders that hold your git repositories, such as ["~/code"]. Each starts with / or ~/. Required.
 roots = ["<your-code-folder>"]
 
-# Your name or email address in commits, passed to `git log --author`. Required for git.
+# Your name or email address in commits, passed to `git log --author`. Required.
 author = "Ada Example"
 
 # How many levels below a root a repository may be.
@@ -226,12 +227,12 @@ max_depth = 3
 
 [sources.claude]
 
-# The folder where Claude Code keeps its projects.
+# The folder where Claude Code keeps its projects. The path starts with / or ~/.
 projects_dir = "~/.claude/projects"
 
 [sources.zsh]
 
-# The zsh history file.
+# The zsh history file. The path starts with / or ~/.
 history = "~/.zsh_history"
 
 # Tickets are recognised by project_keys, so fill those in even if you never look anything up in Jira.
@@ -239,19 +240,19 @@ history = "~/.zsh_history"
 # or token_command.
 [tracker.jira]
 
-# The address of your Jira. Needed for jira-sync.
+# The address of your Jira, such as "https://example.atlassian.net". Needed for jira-sync.
 site = "https://<your-site>.atlassian.net"
 
 # The email address of your Jira account. Needed for jira-sync.
 email = "<your-email>"
 
-# The keys your tickets start with, such as "PROJ". Needed to recognise tickets.
+# A list of the keys your tickets start with, such as ["PROJ"]. Needed to recognise tickets.
 project_keys = ["<your-project-key>"]
 
-# Issue types whose hours can be added to their parent.
+# A list of the issue types whose hours can be added to their parent.
 subtask_types = ["Sub-task"]
 
-# A program and its arguments that print the API token. Used when JIRA_API_TOKEN is not set.
+# A program that prints the API token, as a list with its arguments. Used when JIRA_API_TOKEN is not set.
 # token_command = ["security", "find-generic-password", "-s", "worklog-jira", "-w"]
 
 """.trim_start()

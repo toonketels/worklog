@@ -1,0 +1,347 @@
+namespace worklog.cli
+
+// The pages of `worklog help`. Their texts are in help_texts.blood, args.blood and config.blood.
+
+/// The topics of `help` that are not commands.
+pub const TOPICS: [str; 4] = ["recipes", "model", "config", "agents"]
+
+/// The first page: what worklog does, its commands and its conventions.
+pub fn overview() -> Vec<worklog.core.Line> {
+    let lines: Vec<worklog.core.Line> = [title("$PROGRAM — hours per ticket, from the traces your work leaves"), blank()]
+    let about = "Reads git commits, Claude Code prompts and zsh history, groups them into blocks of work, and works out which tickets the time was for."
+    lines.append_move(paragraph(about, 0, .Value))
+    lines.append_move([blank(), heading("Pipeline"), one("  $PIPELINE", .Command)])
+    lines.append_move(paragraph(PIPELINE_NOTE, 2, .Muted))
+    lines.append_move([blank(), heading("Commands")])
+    let docs = commands()
+    let names = docs.fold(0u64) { width, doc => std.num.max(width, doc.name.char_count()) }
+    let summaries = docs.fold(0u64) { width, doc => std.num.max(width, doc.summary.char_count()) }
+    for doc in docs {
+        let labels = std.text.join([effect.label() for effect in doc.effects], ", ")
+        lines.push(worklog.core.Line {
+            spans: [
+                span_of("  ${padded(doc.name, names)}", .Command),
+                span_of("  ${padded(doc.summary, summaries)}", .Value),
+                span_of("  [$labels]", .Muted),
+            ],
+        })
+    }
+    lines.append_move([blank(), heading("What stays")])
+    let stays = "Events are never deleted, and your own decisions are permanent. Automatic decisions and intervals can be worked out again at any time. Running a command again never loses your work."
+    lines.append_move(paragraph(stays, 2, .Muted))
+    lines.append_move([blank(), heading("Conventions")])
+    lines.append_move(table([Row { left: "dates", doc: DATES }, Row { left: "database", doc: DATABASE }], .Value))
+    lines.append_move([blank(), heading("More")])
+    lines.append_move(table(
+        [
+            Row { left: "$PROGRAM help <command>", doc: "options, effects and examples of a command" },
+            Row { left: "$PROGRAM help recipes", doc: "what to type in common situations" },
+            Row { left: "$PROGRAM help model", doc: "what is stored, and how long it stays" },
+            Row { left: "$PROGRAM help config", doc: "the config file, its settings and the Jira token" },
+            Row { left: "$PROGRAM help agents", doc: "all of this as a guide for coding agents" },
+        ],
+        .Command,
+    ))
+    lines
+}
+
+/// The page about a topic: one of `TOPICS` or the name of a command. `spec` is the parser's, which knows
+/// the usage and the arguments.
+pub fn help_topic(topic: str, spec: cli.Spec) -> Option<Vec<worklog.core.Line>> {
+    match topic {
+        "recipes" => return .Some(recipes_page()),
+        "model" => return .Some(model_page()),
+        "config" => return .Some(config_page()),
+        "agents" => return .Some(agents_page(spec)),
+        _ => {},
+    }
+    for doc in commands() {
+        // `db` alone means its only command.
+        if doc.name != topic && !(doc.name == "db path" && topic == "db") { continue }
+        let id = command_id(spec, doc.name)?
+        return .Some(command_page(doc, spec, id))
+    }
+    .None
+}
+
+priv fn command_page(doc: CommandDoc, spec: cli.Spec, id: cli.CmdId) -> Vec<worklog.core.Line> {
+    let lines: Vec<worklog.core.Line> = [title("$PROGRAM ${doc.name} — ${doc.summary}"), blank()]
+    lines.append_move(paragraph(doc.description, 0, .Value))
+    let usage = usage_of(spec, id)
+    lines.append_move([
+        blank(),
+        worklog.core.Line { spans: [span_of("Usage: ", .Heading), span_of(usage, .Command)] },
+    ])
+    for section in sections(spec, id) {
+        lines.append_move([blank(), heading(section.heading)])
+        lines.append_move(table(section.rows, .Command))
+    }
+    if !doc.modes.is_empty() {
+        lines.append_move([blank(), heading("Behaviour")])
+        lines.append_move(table([Row { left: mode.0.clone(), doc: mode.1.clone() } for mode in doc.modes], .Command))
+    }
+    lines.append_move([blank(), heading("Effects")])
+    lines.append_move(table([Row { left: "[${e.label()}]", doc: e.legend() } for e in doc.effects], .Muted))
+    lines.append_move([blank(), heading("Examples")])
+    for example in doc.examples { lines.push(one("  $example", .Command)) }
+    if !doc.related.is_empty() {
+        let related = std.text.join(doc.related, ", ")
+        lines.append_move([
+            blank(),
+            worklog.core.Line { spans: [span_of("Related: ", .Heading), span_of(related, .Command)] },
+        ])
+    }
+    lines
+}
+
+priv fn recipes_page() -> Vec<worklog.core.Line> {
+    let lines: Vec<worklog.core.Line> = [title("Recipes: what to type in common situations")]
+    for recipe in recipes() {
+        lines.append_move([
+            blank(),
+            worklog.core.Line {
+                spans: [span_of(recipe.title, .Heading), span_of(" — when ${recipe.when}", .Muted)],
+            },
+        ])
+        for i in 0..recipe.steps.len() {
+            let step = recipe.steps[i]
+            let role: worklog.core.Role = if step.what.starts_with(PROGRAM) { .Command } else { .Value }
+            lines.push(worklog.core.Line { spans: [span_of("  ${i + 1}. ", .Value), span_of(step.what, role)] })
+            lines.append_move(paragraph(step.why, 5, .Muted))
+        }
+    }
+    lines
+}
+
+priv fn model_page() -> Vec<worklog.core.Line> {
+    let lines: Vec<worklog.core.Line> = [title("What worklog stores: six tables, and how long their rows stay")]
+    for layer in LAYERS {
+        lines.append_move([
+            blank(),
+            worklog.core.Line { spans: [span_of(layer.table, .Heading), span_of(" — ${layer.holds}", .Value)] },
+        ])
+        lines.append_move(table(
+            [
+                Row { left: "lifetime", doc: layer.lifetime.clone() },
+                Row { left: "written by", doc: layer.written_by.clone() },
+                Row { left: "read by", doc: layer.read_by.clone() },
+            ],
+            .Value,
+        ))
+    }
+    lines.append_move([blank(), heading("What is safe")])
+    for text in SAFETY { lines.append_move(paragraph(text, 2, .Value)) }
+    lines
+}
+
+priv fn config_page() -> Vec<worklog.core.Line> {
+    let lines: Vec<worklog.core.Line> = [title("The config file"), blank()]
+    lines.append_move(paragraph("A TOML file. `worklog init` writes one to start from. It is looked for here:", 0, .Value))
+    lines.append_move(paragraph(CONFIG_FILE, 2, .Command))
+    lines.append_move([blank(), heading("Settings")])
+    let width = 0
+    for s in SETTINGS { width = std.num.max(width, s.name.char_count()) }
+    for s in SETTINGS {
+        lines.push(worklog.core.Line {
+            spans: [span_of("  ${padded(s.name, width)}", .Command), span_of("  ${setting_state(s)}", .Value)],
+        })
+        lines.append_move(paragraph(s.doc, 6, .Muted))
+    }
+    lines.append_move([blank(), heading("Sources")])
+    lines.append_move(paragraph(sources_text(), 2, .Value))
+    lines.append_move([blank(), heading("Placeholders")])
+    lines.append_move(paragraph(PLACEHOLDERS, 2, .Value))
+    lines.append_move([blank(), heading("Jira token")])
+    lines.append_move(paragraph(TOKEN, 2, .Value))
+    lines.append_move(paragraph(KEYCHAIN_FIRST, 2, .Value))
+    lines.push(one("    $KEYCHAIN_STORE", .Command))
+    lines.append_move(paragraph(KEYCHAIN_THEN, 2, .Value))
+    lines.push(one("    token_command = $KEYCHAIN_COMMAND", .Command))
+    lines
+}
+
+/// The default of a setting, or whether it is required.
+priv fn setting_state(s: Setting) -> str {
+    match s.required {
+        .Always => "required",
+        .WithTable => "required with [${split_name(s).0}]",
+        .Never => if s.default.is_empty() { "no default" } else { "default ${s.default}" },
+    }
+}
+
+priv fn sources_text() -> str {
+    let tables: Vec<str> = []
+    for s in SETTINGS {
+        let table = "[${split_name(s).0}]"
+        if table.starts_with("[sources.") && !tables.contains(table) { tables.push(table) }
+    }
+    "A source is read only when its table is in the config: ${std.text.join(tables, ", ")}. A table can be empty when all its settings have a default. [tracker.jira] holds the project keys by which tickets are recognised, so you need it even if you don't use Jira."
+}
+
+/// The guide for coding agents, in Markdown. It is meant for a file, so it has no colours and no wrapped lines.
+priv fn agents_page(spec: cli.Spec) -> Vec<worklog.core.Line> {
+    let out = "<!-- Generated by `worklog help agents`. Don't edit it by hand. -->\n"
+    out.push("# $PROGRAM: a guide for coding agents\n\n")
+    out.push("A command-line tool that estimates hours per ticket from git commits, Claude Code prompts and zsh history. It keeps them in an SQLite database on this computer.\n\n")
+    out.push("Pipeline: $PIPELINE. $PIPELINE_NOTE\n\n")
+    out.push("## Conventions\n\n- Dates: $DATES\n- Database: $DATABASE\n- Config: $CONFIG_FILE\n")
+    out.push("- `resolve` asks questions and stores the answers for good. Leave the answers to the user.\n\n")
+    out.push("## Config\n\n")
+    for s in SETTINGS { out.push("- `${s.name}`: ${setting_state(s)}. ${s.doc}\n") }
+    out.push("\n${sources_text()}\n\n$PLACEHOLDERS\n\n$TOKEN\n\n")
+    out.push("$KEYCHAIN_FIRST\n\n```sh\n$KEYCHAIN_STORE\n```\n\n")
+    out.push("$KEYCHAIN_THEN\n\n```toml\ntoken_command = $KEYCHAIN_COMMAND\n```\n\n")
+    out.push("## Data\n\n| Table | Holds | Lifetime | Written by | Read by |\n|---|---|---|---|---|\n")
+    for l in LAYERS { out.push("| `${l.table}` | ${l.holds} | ${l.lifetime} | ${l.written_by} | ${l.read_by} |\n") }
+    out.push("\n${std.text.join([text.clone() for text in SAFETY], "\n\n")}\n\n## Commands\n\nOptions for every command:\n\n")
+    for section in sections(spec, cli.ROOT_CMD) {
+        if section.heading == "Options" { out.push(bullets(section.rows)) }
+    }
+    for doc in commands() {
+        out.push("\n### `$PROGRAM ${doc.name}`\n\n${doc.description}\n\n")
+        out.push("- Effects: ${std.text.join(["${e.label()} (${e.legend()})" for e in doc.effects], "; ")}\n")
+        if command_id(spec, doc.name) is .Some(id) {
+            out.push("- Usage: `${usage_of(spec, id)}`\n")
+            for section in sections(spec, id) {
+                if section.heading != "Global Options" { out.push(bullets(section.rows)) }
+            }
+        }
+        out.push(bullets([Row { left: mode.0.clone(), doc: mode.1.clone() } for mode in doc.modes]))
+        out.push("\n```sh\n${std.text.join(doc.examples, "\n")}\n```\n")
+    }
+    out.push("\n## Recipes\n")
+    for recipe in recipes() {
+        out.push("\n### ${recipe.title}\n\nWhen ${recipe.when}:\n\n")
+        for i in 0..recipe.steps.len() {
+            let step = recipe.steps[i]
+            let what = if step.what.starts_with(PROGRAM) { "`${step.what}`" } else { step.what.clone() }
+            out.push("${i + 1}. $what: ${step.why}\n")
+        }
+    }
+    [one(text, .Value) for text in out.lines()]
+}
+
+priv fn bullets(rows: Vec<Row>) -> str {
+    let out = ""
+    for row in rows {
+        if !row.left.starts_with("-h,") { out.push("- `${row.left}`: ${row.doc}\n") }
+    }
+    out
+}
+
+/// A line of a table with two columns.
+priv struct Row {
+    left: str
+    doc: str
+}
+
+/// A list of arguments or options.
+priv struct Section {
+    heading: str
+    rows: Vec<Row>
+}
+
+/// The command that `name` spells, such as `db path`.
+priv fn command_id(spec: cli.Spec, name: str) -> Option<cli.CmdId> {
+    let id = cli.ROOT_CMD
+    for word in name.split(" ") { id = spec.find_child(id, word)? }
+    .Some(id)
+}
+
+/// The parser's help for a command. The parser hides the fields of `cli.Arg`, so its text is the only way
+/// to its arguments. Without wrapping, each of them is on one line.
+priv fn parser_help(spec: cli.Spec, id: cli.CmdId) -> Vec<str> {
+    let unwrapped = cli.with_wrap(spec.clone(), 0)
+    cli.help(unwrapped, id, .Long).lines()
+}
+
+priv fn summary_in(spec: cli.Spec, name: str) -> str {
+    let .Some(id) = command_id(spec, name) else { return "" }
+    parser_help(spec, id)[0].clone()
+}
+
+priv fn usage_of(spec: cli.Spec, id: cli.CmdId) -> str {
+    std.text.strip_prefix(cli.usage(spec, id), "Usage: ") ?? ""
+}
+
+/// The arguments and options of a command, under the headings of the parser.
+priv fn sections(spec: cli.Spec, id: cli.CmdId) -> Vec<Section> {
+    let found: Vec<Section> = []
+    for text in parser_help(spec, id) {
+        if !text.starts_with(" ") && text.ends_with(":") {
+            found.push(Section { heading: text[0..text.len() - 1].clone(), rows: [] })
+        } else if text.starts_with(" ") && !found.is_empty() {
+            let row = text.trim()
+            let (left, doc) = match (try row.split_once("  ")) {
+                .Ok(parts) => (parts.before.clone(), parts.after.trim()),
+                .Err(_) => (row.clone(), ""),
+            }
+            found[found.len() - 1].rows.push(Row { left, doc })
+        }
+    }
+    found
+}
+
+/// How many columns a page is wide.
+priv const PAGE_WIDTH: u64 = 100
+
+priv const SPACE: std.text.Char = 0x20
+
+priv fn one(text: str, role: worklog.core.Role) -> worklog.core.Line {
+    worklog.core.Line { spans: [span_of(text, role)] }
+}
+
+priv fn blank() -> worklog.core.Line {
+    worklog.core.Line { spans: [] }
+}
+
+priv fn title(text: str) -> worklog.core.Line {
+    one(text, .Title)
+}
+
+priv fn heading(text: str) -> worklog.core.Line {
+    one(text, .Heading)
+}
+
+/// `text` in lines that fit the page, each after `indent` spaces.
+priv fn paragraph(text: str, indent: u64, role: worklog.core.Role) -> Vec<worklog.core.Line> {
+    [one("${padded("", indent)}$part", role) for part in wrapped(text, PAGE_WIDTH - indent)]
+}
+
+/// Two columns, the second one wrapped.
+priv fn table(rows: Vec<Row>, left: worklog.core.Role) -> Vec<worklog.core.Line> {
+    let width = rows.fold(0u64) { width, row => std.num.max(width, row.left.char_count()) }
+    let lines: Vec<worklog.core.Line> = []
+    for row in rows {
+        let parts = wrapped(row.doc, PAGE_WIDTH - width - 4)
+        for i in 0..parts.len() {
+            let start = padded(if i == 0 { row.left } else { "" }, width)
+            lines.push(worklog.core.Line { spans: [span_of("  $start", left), span_of("  ${parts[i]}", .Muted)] })
+        }
+    }
+    lines
+}
+
+/// `text` cut at spaces into parts of at most `width` characters. A longer word gets a part of its own.
+priv fn wrapped(text: str, width: u64) -> Vec<str> {
+    let parts: Vec<str> = []
+    let part = ""
+    for word in text.split(" ") {
+        if part.is_empty() {
+            part = word.clone()
+        } else if part.char_count() + 1 + word.char_count() > width {
+            parts.push(part)
+            part = word.clone()
+        } else {
+            part.push(" $word")
+        }
+    }
+    parts.push(part)
+    parts
+}
+
+priv fn padded(text: str, width: u64) -> str {
+    let out = ""
+    out.push_pad_end(text, width, SPACE)
+    out
+}

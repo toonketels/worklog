@@ -1,0 +1,333 @@
+namespace worklog.cli
+
+priv fn spec() -> cli.Spec {
+    cli.describe<Args>("worklog")
+}
+
+/// The page for `topic`, or an empty text when there is none.
+priv fn page(topic: str) -> str {
+    match help_topic(topic, spec()) {
+        .Some(lines) => worklog.core.plain(lines),
+        .None => "",
+    }
+}
+
+priv fn doc_of(name: str) -> CommandDoc {
+    for doc in commands() {
+        if doc.name == name { return doc.clone() }
+    }
+    assert false
+    commands()[0].clone()
+}
+
+/// Every page and the overview.
+priv fn all_pages() -> Vec<str> {
+    let pages: Vec<str> = [worklog.core.plain(overview())]
+    for topic in TOPICS { pages.push(page(topic)) }
+    for doc in commands() { pages.push(page(doc.name)) }
+    pages
+}
+
+/// The `worklog` command lines in `text`, one a line there, without the program's name and what follows a `>`.
+priv fn command_lines(text: str) -> Vec<Vec<str>> {
+    let found: Vec<Vec<str>> = []
+    for line in text.lines() {
+        let command = std.text.strip_prefix(line.trim(), "worklog ") ?? continue
+        let words: Vec<str> = []
+        for word in command.split(" ") {
+            if word == ">" { break }
+            // A real value for `<day>` and the like.
+            words.push(if word.starts_with("<") { "2026-05-04" } else { word.clone() })
+        }
+        found.push(words)
+    }
+    found
+}
+
+priv fn parses(words: Vec<str>) -> bool {
+    try { cli.parse<Args>(words)?.global.no_color == false } catch { cli.Usage { .. } => false }
+}
+
+test "every command of the parser has a doc, and every doc a command" {
+    let s = spec()
+    let words: Vec<str> = []
+    for doc in commands() {
+        assert command_id(s, doc.name).is_some()
+        words.append_move(doc.name.split(" "))
+    }
+    for i in 1..s.cmds.len() { assert words.contains(s.cmds[i].name) }
+    // Nothing twice, either.
+    assert words.len() == s.cmds.len() - 1
+    assert commands().len() == 13
+}
+
+test "every doc is filled in, and its related commands exist" {
+    let names = [doc.name.clone() for doc in commands()]
+    for doc in commands() {
+        assert !doc.summary.is_empty()
+        assert !doc.description.is_empty()
+        assert !doc.examples.is_empty()
+        assert !doc.effects.is_empty()
+        for name in doc.related {
+            assert names.contains(name)
+            assert name != doc.name
+        }
+    }
+}
+
+test "the summary is the parser's own" {
+    assert doc_of("init").summary == "Write a starter config"
+    assert doc_of("db path").summary == "Print where the database is"
+}
+
+test "docs tell what each mode does and what a command changes" {
+    assert doc_of("attribute").modes.any({ mode => mode.0 == "--all" })
+    assert doc_of("jira-sync").modes.any({ mode => mode.0 == "--refresh" })
+    for name in ["update", "ingest", "attribute", "compute", "resolve", "jira-sync", "report", "explain"] {
+        assert !doc_of(name).modes.is_empty()
+    }
+    // These work out the intervals anew before they show anything.
+    for name in ["report", "explain", "resolve"] { assert doc_of(name).effects.contains(.RebuildDerived) }
+    assert doc_of("resolve").effects.contains(.AppendJournal)
+    assert doc_of("init").effects == [.WriteConfig]
+    assert doc_of("update").effects == [.AppendEvidence, .RebuildAuto]
+}
+
+test "effects have their own labels" {
+    assert Effect.ReadOnly.label() == "read-only"
+    assert Effect.WriteConfig.label() == "write-config"
+    assert Effect.AppendEvidence.label() == "append-evidence"
+    assert Effect.RebuildAuto.label() == "rebuild-auto"
+    assert Effect.AppendJournal.label() == "append-journal"
+    assert Effect.RebuildDerived.label() == "rebuild-derived"
+    assert Effect.Network.label() == "network"
+    assert Effect.EditLabels.label() == "edit-labels"
+}
+
+test "the overview names every command and topic and fits a terminal" {
+    let text = worklog.core.plain(overview())
+    for doc in commands() {
+        assert text.contains("  ${doc.name} ")
+        assert text.contains(doc.summary)
+        for effect in doc.effects { assert text.contains(effect.label()) }
+    }
+    for topic in TOPICS { assert text.contains("worklog help $topic") }
+    for part in ["ingest → attribute → compute", "never deleted", "WORKLOG_DB", "XDG_DATA_HOME", "start_date"] {
+        assert text.contains(part)
+    }
+    assert !text.contains("Jira tickets")
+    assert text.lines().len() <= 40
+}
+
+test "pages for reading fit in 100 columns" {
+    let pages: Vec<str> = [worklog.core.plain(overview())]
+    for topic in ["recipes", "model", "config"] { pages.push(page(topic)) }
+    for doc in commands() { pages.push(page(doc.name)) }
+    for text in pages {
+        for line in text.lines() {
+            assert std.text.char_count(line) <= 100
+            assert line.trim_end() == line
+        }
+    }
+}
+
+test "the page of a command has its usage, arguments, modes, effects, examples and related commands" {
+    let ingest = page("ingest")
+    for part in [
+        "Usage: worklog ingest [OPTIONS]", "--source <NAME>", "git, claude or zsh", "--from <DATE>", "--db <PATH>",
+        "[append-evidence]", "worklog ingest --source zsh", "attribute, compute",
+    ] {
+        assert ingest.contains(part)
+    }
+    assert page("explain").contains("<DAY>")
+    assert page("completion").contains("zsh, bash, fish")
+    for doc in commands() {
+        let text = page(doc.name)
+        // Wrapping can break a text anywhere, so compare the words.
+        let words = std.text.join(text.split_whitespace(), " ")
+        assert words.contains(doc.description)
+        for mode in doc.modes { assert words.contains("${mode.0} ${mode.1}") }
+        for effect in doc.effects { assert words.contains("[${effect.label()}] ${effect.legend()}") }
+        for example in doc.examples { assert text.contains("\n  $example\n") }
+    }
+}
+
+test "every option and argument of the parser is on a page" {
+    let s = spec()
+    let pages = all_pages()
+    assert s.args.len() > 15
+    for arg in s.args {
+        // The parser spells `group_by` as `--group-by`.
+        let option = "--${arg.field.replace("_", "-")} "
+        let argument = std.text.upper(arg.field)
+        assert pages.any({ text =>
+            text.contains("\n  $option") || text.contains("\n  <$argument>") || text.contains("\n  [$argument]")
+        })
+    }
+}
+
+test "the listed sources are the ones there are" {
+    provide {
+        worklog.core.Progress.Null, std.sys.MemFs, std.sys.SystemProcess,
+        worklog.core.Sources.BuiltIn(.None, .None, .None),
+    } {
+        for source in worklog.core.Sources.list() { assert page("ingest").contains(source.name) }
+    }
+}
+
+test "topics are the named ones and every command, and nothing else" {
+    for topic in ["recipes", "model", "config", "agents", "db path", "db", "jira-sync", "help"] {
+        assert help_topic(topic, spec()).is_some()
+    }
+    assert page("db") == page("db path")
+    for topic in ["", "json", "readme-table", "path", "db x", "ingest x"] {
+        assert help_topic(topic, spec()).is_none()
+    }
+}
+
+test "the recipes are the seven situations" {
+    let text = page("recipes")
+    for title in [
+        "First run", "Daily driver", "A number looks off", "Week-end cleanup", "Jira stories", "Monthly summary",
+        "By category",
+    ] {
+        assert text.contains("$title — when ")
+    }
+    assert text.contains("worklog explain <day>")
+}
+
+test "the daily recipe is two commands" {
+    let text = page("recipes")
+    let start = text.find("Daily driver")?
+    let end = text.find("A number looks off")?
+    let daily = text[start..end].clone()
+    assert command_lines(daily.replace("1. ", "").replace("2. ", "")) == [["update"], ["report"]]
+}
+
+test "the first run is init, the config, update and report" {
+    let text = page("recipes")
+    let first = text[0..text.find("Daily driver")?].clone()
+    let at = 0
+    for part in ["1. worklog init\n", "2. fill in the config\n", "3. worklog update\n", "4. worklog report\n"] {
+        at = first.find_from(part, at)?
+    }
+}
+
+test "recipes and examples are commands that the parser takes" {
+    let lines: Vec<Vec<str>> = []
+    for doc in commands() {
+        for example in doc.examples { lines.append_move(command_lines(example)) }
+    }
+    let numbered = page("recipes")
+    for n in 1..=9 { numbered = numbered.replace("  $n. ", "") }
+    lines.append_move(command_lines(numbered))
+    assert lines.len() > 25
+    for words in lines {
+        assert parses(words)
+    }
+    assert !parses(["report", "--nope"])
+}
+
+test "the model names every table, who writes it and what is safe" {
+    let text = page("model")
+    for table in ["events", "auto_attributions", "decisions", "intervals", "tickets", "labels"] {
+        assert text.contains("\n$table — ")
+    }
+    assert text.contains("No command deletes evidence")
+    assert text.contains("current_attributions")
+}
+
+test "the config page has every setting, where the file is and how to give the token" {
+    let text = page("config")
+    let words = std.text.join(text.split_whitespace(), " ")
+    for s in SETTINGS {
+        assert text.contains("\n  ${s.name}")
+        assert words.contains(s.doc)
+        if !s.default.is_empty() { assert words.contains("${s.name} default ${s.default}") }
+    }
+    assert words.contains("timezone required The")
+    assert words.contains("start_date required The")
+    assert words.contains("sources.git.roots required with [sources.git] A list")
+    assert words.contains("sources.git.author required with [sources.git] Your")
+    assert words.contains("tracker.jira.site no default The")
+    for part in [
+        "--config", "XDG_CONFIG_HOME", "~/.config/worklog/config.toml", "JIRA_API_TOKEN", "token_command", "<your-",
+        "[sources.git], [sources.claude], [sources.zsh]", "[tracker.jira]",
+    ] {
+        assert words.contains(part)
+    }
+}
+
+test "the guide for coding agents is plain Markdown from the same data" {
+    let lines = help_topic("agents", spec()) ?? []
+    let text = worklog.core.plain(lines)
+    assert text.starts_with("<!-- Generated by `worklog help agents`. Don't edit it by hand. -->\n# worklog")
+    assert !text.contains("\n\n\n")
+    for line in lines {
+        for s in line.spans { assert s.role == .Value }
+    }
+    for doc in commands() {
+        assert text.contains("### `worklog ${doc.name}`\n")
+        assert text.contains(doc.description)
+        for example in doc.examples { assert text.contains(example) }
+    }
+    for part in ["`PROJ-12 [reason]`", "JIRA_API_TOKEN", "auto_attributions", "First run", "--group-by"] {
+        assert text.contains(part)
+    }
+}
+
+test "the guide for coding agents has the settings, sources, placeholders and token commands of the config page" {
+    let text = page("agents")
+    for s in SETTINGS { assert text.contains("- `${s.name}`: ${setting_state(s)}. ${s.doc}\n") }
+    for part in [sources_text(), PLACEHOLDERS.clone(), TOKEN.clone(), KEYCHAIN_STORE.clone(), KEYCHAIN_COMMAND.clone()] {
+        assert text.contains(part)
+    }
+    // Outside code, Markdown takes these for HTML and shows nothing.
+    let code = false
+    for part in text.split("`") {
+        assert code || !(part.contains("<your") || part.contains("<monday"))
+        code = !code
+    }
+}
+
+test "completion after help offers every command and topic" {
+    let words = [doc.name.split(" ")[0].clone() for doc in commands()]
+    for topic in TOPICS { words.push(topic.clone()) }
+    assert cli.complete(spec(), .Fish).contains(std.text.join(words, " "))
+    assert cli.complete(spec(), .Zsh).contains(std.text.join(words, " "))
+}
+
+test "the pages say what the rules and the sources really do" {
+    let attribute = doc_of("attribute")
+    assert attribute.description.contains("The branch of a commit isn't known")
+    assert attribute.modes.any({ mode => mode.0 == "--all" && mode.1.contains("run `worklog ingest` first") })
+    assert doc_of("ingest").description.contains("When a whole source can't be read, nothing is stored")
+    assert doc_of("update").description.contains("every event without a decision")
+    assert doc_of("resolve").description.contains("`explain` can also point at time")
+    assert doc_of("completion").description.contains("autoload -Uz compinit && compinit")
+    assert !page("model").contains("the same commands")
+}
+
+test "no page names a topic that is gone, or a longer ticket number than the invented ones" {
+    for text in all_pages() {
+        assert !text.contains("help json")
+        assert !text.contains("readme-table")
+        assert !text.contains("startDate")
+        let digits = text.replace("PROJ-12", "").replace("PROJ-7", "")
+        assert !digits.contains("PROJ-1") && !digits.contains("PROJ-7")
+    }
+}
+
+test "headings, commands and notes have their roles" {
+    let lines = overview()
+    assert lines[0].spans[0].role == .Title
+    let roles: Vec<worklog.core.Role> = []
+    for line in lines {
+        for s in line.spans { roles.push(s.role) }
+    }
+    for role in [worklog.core.Role.Heading, .Command, .Muted] { assert roles.contains(role) }
+    for topic in ["recipes", "model", "config", "report", "db path"] {
+        let page_lines = help_topic(topic, spec()) ?? []
+        assert page_lines[0].spans[0].role == .Title
+    }
+}

@@ -284,6 +284,44 @@ test "SETTINGS describes every key once" {
     }
 }
 
+/// A config without the setting `left_out`. It has every table, and every setting that must be there.
+priv fn config_without(left_out: str) -> str {
+    let out = ""
+    let current = ""
+    for s in SETTINGS {
+        let (table, key) = split_name(s)
+        if table != current {
+            out.push("[$table]\n")
+            current = table
+        }
+        let value = match s.name {
+            "timezone" => "\"Europe/London\"",
+            "start_date" => "\"2026-01-01\"",
+            "sources.git.roots" => "[\"~/code\"]",
+            "sources.git.author" => "\"Ada Example\"",
+            _ => continue,
+        }
+        if s.name != left_out { out.push("$key = $value\n") }
+    }
+    out
+}
+
+test "a setting is marked as required when the parser insists on it" {
+    assert message(config_without("")) == ""
+    for s in SETTINGS {
+        let refused = if s.required == .Never { "" } else { "config.toml: ${s.name} is required" }
+        assert message(config_without(s.name)) == refused
+    }
+    // Without its table the setting isn't missed.
+    assert message(REQUIRED) == ""
+    for s in SETTINGS {
+        let (table, _) = split_name(s)
+        assert s.required != .WithTable || !table.is_empty()
+        assert s.required != .Always || table.is_empty()
+        assert s.required == .Never || s.default.is_empty()
+    }
+}
+
 test "the matcher needs real project keys" {
     let needed = "config.toml: tracker.jira.project_keys must be set to recognise tickets, such as [\"PROJ\"]"
     for text in ["", "[tracker.jira]", "[tracker.jira]\nproject_keys = []",

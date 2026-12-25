@@ -25,12 +25,22 @@ pub struct Config.Error {
     pub message: str
 }
 
+/// When a setting must be in the config.
+@derive(Copy, Eq, Show)
+pub enum Setting.Required {
+    Never
+    Always
+    /// Only when the table it is in is there.
+    WithTable
+}
+
 /// A key of the config file.
 pub struct Setting {
     /// The name with its tables, `sources.git.roots`.
     pub name: str
-    /// The value when it is left out, as TOML. Empty when there is none; `doc` then says whether it is required.
+    /// The value when it is left out, as TOML. Empty when there is none.
     pub default: str
+    pub required: Setting.Required = .Never
     /// One line for the user.
     pub doc: str
 }
@@ -40,9 +50,15 @@ pub const SETTINGS: [Setting; 15] = [
     Setting {
         name: "timezone",
         default: "",
-        doc: "The name of your time zone, such as \"Europe/London\". Required.",
+        required: .Always,
+        doc: "The name of your time zone, such as \"Europe/London\".",
     },
-    Setting { name: "start_date", default: "", doc: "The first day to read from the sources. Required." },
+    Setting {
+        name: "start_date",
+        default: "",
+        required: .Always,
+        doc: "The first day to read from the sources, in quotes: \"YYYY-MM-DD\".",
+    },
     Setting {
         name: "gap_minutes",
         default: "60",
@@ -56,17 +72,19 @@ pub const SETTINGS: [Setting; 15] = [
     Setting {
         name: "database",
         default: "",
-        doc: "The database file. Without it: $$XDG_DATA_HOME/worklog/worklog.db or ~/.local/share/worklog/worklog.db.",
+        doc: "The database file. The path starts with / or ~/. Without it: $$XDG_DATA_HOME/worklog/worklog.db or ~/.local/share/worklog/worklog.db.",
     },
     Setting {
         name: "sources.git.roots",
         default: "",
-        doc: "Folders that hold your git repositories. Required for git.",
+        required: .WithTable,
+        doc: "A list of the folders that hold your git repositories, such as [\"~/code\"]. Each starts with / or ~/.",
     },
     Setting {
         name: "sources.git.author",
         default: "",
-        doc: "Your name or email address in commits, passed to `git log --author`. Required for git.",
+        required: .WithTable,
+        doc: "Your name or email address in commits, passed to `git log --author`.",
     },
     Setting {
         name: "sources.git.max_depth",
@@ -76,13 +94,17 @@ pub const SETTINGS: [Setting; 15] = [
     Setting {
         name: "sources.claude.projects_dir",
         default: "\"~/.claude/projects\"",
-        doc: "The folder where Claude Code keeps its projects.",
+        doc: "The folder where Claude Code keeps its projects. The path starts with / or ~/.",
     },
-    Setting { name: "sources.zsh.history", default: "\"~/.zsh_history\"", doc: "The zsh history file." },
+    Setting {
+        name: "sources.zsh.history",
+        default: "\"~/.zsh_history\"",
+        doc: "The zsh history file. The path starts with / or ~/.",
+    },
     Setting {
         name: "tracker.jira.site",
         default: "",
-        doc: "The address of your Jira. Needed for jira-sync.",
+        doc: "The address of your Jira, such as \"https://example.atlassian.net\". Needed for jira-sync.",
     },
     Setting {
         name: "tracker.jira.email",
@@ -92,19 +114,27 @@ pub const SETTINGS: [Setting; 15] = [
     Setting {
         name: "tracker.jira.project_keys",
         default: "",
-        doc: "The keys your tickets start with, such as \"PROJ\". Needed to recognise tickets.",
+        doc: "A list of the keys your tickets start with, such as [\"PROJ\"]. Needed to recognise tickets.",
     },
     Setting {
         name: "tracker.jira.subtask_types",
         default: "[\"Sub-task\"]",
-        doc: "Issue types whose hours can be added to their parent.",
+        doc: "A list of the issue types whose hours can be added to their parent.",
     },
     Setting {
         name: "tracker.jira.token_command",
         default: "",
-        doc: "A program and its arguments that print the API token. Used when JIRA_API_TOKEN is not set.",
+        doc: "A program that prints the API token, as a list with its arguments. Used when JIRA_API_TOKEN is not set.",
     },
 ]
+
+/// The table a setting is in and its key there. The table is empty for a setting outside all tables.
+priv fn split_name(s: Setting) -> (str, str) {
+    match (try std.text.rsplit_once(s.name, ".")) {
+        .Ok(parts) => (parts.before.clone(), parts.after.clone()),
+        .Err(_) => ("", s.name.clone()),
+    }
+}
 
 /// A year. Without a limit, adding the minutes to a time could overflow.
 priv const MAX_MINUTES: i64 = 525_600

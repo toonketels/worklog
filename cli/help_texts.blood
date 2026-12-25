@@ -1,0 +1,413 @@
+namespace worklog.cli
+
+// What the pages of help.blood say.
+
+/// What a command changes.
+@derive(Copy, Eq)
+pub enum Effect {
+    ReadOnly
+    WriteConfig
+    AppendEvidence
+    RebuildAuto
+    AppendJournal
+    RebuildDerived
+    Network
+    EditLabels
+}
+
+/// The short name of the effect.
+pub fn Effect.label(e: Effect) -> str {
+    match e {
+        .ReadOnly => "read-only",
+        .WriteConfig => "write-config",
+        .AppendEvidence => "append-evidence",
+        .RebuildAuto => "rebuild-auto",
+        .AppendJournal => "append-journal",
+        .RebuildDerived => "rebuild-derived",
+        .Network => "network",
+        .EditLabels => "edit-labels",
+    }
+}
+
+/// What the effect means, in one line.
+pub fn Effect.legend(e: Effect) -> str {
+    match e {
+        .ReadOnly => "changes nothing",
+        .WriteConfig => "creates the config file; never replaces one",
+        .AppendEvidence => "adds events or refreshes stored ones; never deletes any",
+        .RebuildAuto => "writes automatic decisions, which can be worked out again at any time",
+        .AppendJournal => "adds your own decisions, which are permanent",
+        .RebuildDerived => "replaces all intervals, which are worked out from the events and the decisions",
+        .Network => "asks Jira and stores what it says about tickets",
+        .EditLabels => "changes your labels, which nothing else does",
+    }
+}
+
+/// What there is to say about a command besides its arguments, which the parser knows.
+pub struct CommandDoc {
+    /// The words to type after `worklog`.
+    pub name: str
+    /// The help line of the command in args.blood. `commands` fills it in.
+    pub summary: str = ""
+    pub description: str
+    pub examples: Vec<str>
+    pub effects: Vec<Effect>
+    /// A way to use the command, or an answer it takes, and what it does then.
+    pub modes: Vec<(str, str)>
+    /// The names of other commands.
+    pub related: Vec<str>
+}
+
+priv const PROGRAM: str = "worklog"
+
+priv const PIPELINE: str = "ingest → attribute → compute → report / resolve / explain"
+
+priv const PIPELINE_NOTE: str = "`update` does the first two steps. `report`, `resolve` and `explain` do `compute` themselves."
+
+priv const DATES: str = "YYYY-MM-DD, a day in your configured time zone. A range includes both its days. Without --from it starts at start_date in the config, and without --to it ends today."
+
+priv const DATABASE: str = "--db, else WORKLOG_DB, else `database` in the config, else $$XDG_DATA_HOME/worklog/worklog.db, else ~/.local/share/worklog/worklog.db"
+
+priv const CONFIG_FILE: str = "--config, else $$XDG_CONFIG_HOME/worklog/config.toml, else ~/.config/worklog/config.toml"
+
+priv const TOKEN: str = "Only jira-sync needs an API token. Set the environment variable JIRA_API_TOKEN, or let token_command in the config name a program that prints the token. The variable goes first. worklog never stores the token, and refuses a config with a `token` setting."
+
+/// Every command, in the order of the overview.
+pub fn commands() -> Vec<CommandDoc> {
+    let docs: Vec<CommandDoc> = [
+        CommandDoc {
+            name: "init",
+            description: "Writes a config file with every setting and its explanation. It fills in the time zone of your system, the name git puts in your commits, and a start date 30 days ago. Fill in the rest yourself: see `worklog help config`. It never replaces a file.",
+            examples: ["worklog init", "worklog init --config ~/worklog.toml"],
+            effects: [.WriteConfig],
+            modes: [],
+            related: ["update"],
+        },
+        CommandDoc {
+            name: "update",
+            description: "Does `ingest` for every source in the config, and then `attribute` for every event without a decision, old or new. This is all that has to run before a report. Running it again is safe.",
+            examples: ["worklog update", "worklog update --from 2026-05-04"],
+            effects: [.AppendEvidence, .RebuildAuto],
+            modes: [("default", "stores each event once, and keeps the decisions there are")],
+            related: ["ingest", "attribute", "report"],
+        },
+        CommandDoc {
+            name: "ingest",
+            description: "Reads your git commits, your Claude Code prompts and your zsh history, and stores them as events. Only sources in the config are read. A path that doesn't exist gives a warning. When a whole source can't be read, nothing is stored. Single repositories, folders and session files that can't be read are skipped. Shell commands count only when zsh saves their times (`setopt extended_history`).",
+            examples: ["worklog ingest", "worklog ingest --source zsh --from 2026-05-04"],
+            effects: [.AppendEvidence],
+            modes: [
+                (
+                    "default",
+                    "stores each event once, however often it is read. Reading it again can refresh the text and the context of a prompt, and replaces the repository of a commit when only the new name has a ticket in it.",
+                ),
+            ],
+            related: ["attribute", "compute", "update"],
+        },
+        CommandDoc {
+            name: "attribute",
+            description: "Decides by rules which ticket an event is for. High confidence: a commit message that starts with a ticket (`PROJ-12 ..`), a repository with a ticket in its name, or a prompt from a session on a branch with a ticket in its name. The branch of a commit isn't known. Medium: a prompt that mentions exactly one ticket. Low: a ticket that is the only one decided on that day in the same repository. Shell commands get no automatic decision; they count for the nearest event in their block that has one.",
+            examples: ["worklog attribute", "worklog attribute --all"],
+            effects: [.RebuildAuto],
+            modes: [
+                ("default", "looks only at events without a decision"),
+                (
+                    "--all",
+                    "removes all automatic decisions and makes them again. Your own decisions stay. After a change of project_keys, run `worklog ingest` first, because it stores the tickets that prompts mention. It refreshes the prompts from its first day on.",
+                ),
+            ],
+            related: ["resolve", "explain", "update"],
+        },
+        CommandDoc {
+            name: "compute",
+            description: "Groups the events into blocks of work and stores how long each event took. A pause longer than gap_minutes, 60 by default, ends a block. A block starts pad_minutes, 15 by default, before its first event. An event takes the time since the one before it. Without a decision of its own it counts for the nearest event in the block that has one. Time is split at midnight in your time zone. You rarely need this command, because `report`, `explain` and `resolve` do the same first.",
+            examples: ["worklog compute"],
+            effects: [.RebuildDerived],
+            modes: [
+                (
+                    "default",
+                    "replaces all intervals. The same events, decisions and settings always give the same intervals.",
+                ),
+            ],
+            related: ["report", "explain", "resolve"],
+        },
+        CommandDoc {
+            name: "resolve",
+            description: "Asks you about each block in which no event has more than a low-confidence decision, the longest block first. Your answer counts for every event in the block and goes before any automatic decision. A block you decided about doesn't come back. The dates limit the days on which blocks start. `explain` can also point at time that this command doesn't ask about, because the block already has a surer decision.",
+            examples: ["worklog resolve", "worklog resolve --from 2026-05-04"],
+            effects: [.RebuildDerived, .AppendJournal],
+            modes: [
+                ("PROJ-12 [reason]", "the block was for this ticket; stored for good"),
+                ("n", "the block was not for a ticket; stored for good"),
+                ("s", "skip the block; stores nothing"),
+                ("?", "show the events of the block"),
+                ("q", "quit; earlier answers stay"),
+            ],
+            related: ["explain", "report"],
+        },
+        CommandDoc {
+            name: "jira-sync",
+            description: "Optional. Looks up the title, the type and the parent of your tickets in Jira, so that reports show titles and `--group-by story` works. $TOKEN When a lookup fails the command stops, but what it stored before stays.",
+            examples: ["worklog jira-sync", "worklog jira-sync --refresh"],
+            effects: [.Network],
+            modes: [
+                (
+                    "default",
+                    "asks about every ticket that events are for, also when it is already stored, except tickets that Jira didn't have before. Then asks about parents that are not stored yet.",
+                ),
+                ("--refresh", "asks about the missing tickets and all parents again too"),
+            ],
+            related: ["report"],
+        },
+        CommandDoc {
+            name: "report",
+            description: "Shows the hours per ticket for each day, to a tenth of an hour. Time that is not for a ticket, or not decided, has its own rows. `--group-by story` adds the hours of sub-tasks to their parents, once `jira-sync` has stored both. `--group-by` with the key of a label makes a row for each of its values.",
+            examples: [
+                "worklog report --from 2026-05-04",
+                "worklog report --from 2026-05-04 --group-by story --csv",
+                "worklog report --from 2026-05-01 --to 2026-05-31 --totals",
+                "worklog report --from 2026-05-01 --to 2026-05-31 --group-by category --exclude category=chore",
+            ],
+            effects: [.RebuildDerived],
+            modes: [
+                ("default", "works out the intervals first, so the hours are always up to date"),
+                ("--filter", "also leaves out time without a ticket, because it has no labels"),
+            ],
+            related: ["explain", "jira-sync", "label"],
+        },
+        CommandDoc {
+            name: "label",
+            description: "Gives tickets labels of your own, one value per key. Labels never change hours; they only group and filter reports. Without words it lists all labels.",
+            examples: ["worklog label add PROJ-12 category=backend area=search", "worklog label rm PROJ-12 area", "worklog label"],
+            effects: [.EditLabels],
+            modes: [
+                ("add", "sets each KEY=VALUE, in place of an earlier value for that key"),
+                ("rm", "removes a label; with KEY=VALUE only when it has that value"),
+            ],
+            related: ["report"],
+        },
+        CommandDoc {
+            name: "explain",
+            description: "Shows why a day has the hours it has: the hours per ticket, the events that decide in each block and how sure their decisions are, whether time is an event's own or inherited from a decision nearby, and suggestions for what to check.",
+            examples: ["worklog explain 2026-05-04", "worklog explain 2026-05-04 --ticket PROJ-7 --full"],
+            effects: [.RebuildDerived],
+            modes: [
+                ("default", "works out the intervals first, so the hours are always up to date"),
+            ],
+            related: ["resolve", "report"],
+        },
+        CommandDoc {
+            name: "db path",
+            description: "Prints the path of the database that the other commands use: $DATABASE. It is an SQLite file, so you can ask it your own questions.",
+            examples: ["worklog db path", "sqlite3 \"$$(worklog db path)\" 'SELECT COUNT(*) FROM events'"],
+            effects: [.ReadOnly],
+            modes: [],
+            related: [],
+        },
+        CommandDoc {
+            name: "help",
+            description: "Without a topic it shows the overview. A topic is the name of a command, `recipes` for what to type in common situations, `model` for what is stored and how long it stays, `config` for the settings, or `agents` for a guide for coding agents that use worklog.",
+            examples: ["worklog help", "worklog help resolve", "worklog help recipes"],
+            effects: [.ReadOnly],
+            modes: [],
+            related: ["completion"],
+        },
+        CommandDoc {
+            name: "completion",
+            description: "Prints a script that lets your shell complete commands and options. Save it where your shell looks for such scripts. For zsh, the folder must exist and be in your fpath; then run `autoload -Uz compinit && compinit`, or put that in ~/.zshrc after the line that sets fpath.",
+            examples: [
+                "worklog completion zsh > ~/.zfunc/_worklog",
+                "worklog completion bash > ~/.local/share/bash-completion/completions/worklog",
+                "worklog completion fish > ~/.config/fish/completions/worklog.fish",
+            ],
+            effects: [.ReadOnly],
+            modes: [],
+            related: ["help"],
+        },
+    ]
+    let spec = cli.describe<Args>(PROGRAM)
+    for doc in mut docs { doc.summary = summary_in(spec, doc.name) }
+    docs
+}
+
+/// Something to do in a recipe.
+priv struct RecipeStep {
+    /// A command to type, or an instruction when it doesn't start with the name of the program.
+    what: str
+    why: str
+}
+
+/// What to do in a common situation.
+priv struct Recipe {
+    title: str
+    /// Goes on after "when".
+    when: str
+    steps: Vec<RecipeStep>
+}
+
+priv fn recipes() -> Vec<Recipe> {
+    [
+        Recipe {
+            title: "First run",
+            when: "you have just installed worklog",
+            steps: [
+                RecipeStep { what: "worklog init", why: "writes a starter config" },
+                RecipeStep {
+                    what: "fill in the config",
+                    why: "`worklog help config` tells where the file is and explains every setting",
+                },
+                RecipeStep { what: "worklog update", why: "reads your sources and decides which tickets the events are for" },
+                RecipeStep { what: "worklog report", why: "shows the hours per ticket for each day" },
+            ],
+        },
+        Recipe {
+            title: "Daily driver",
+            when: "a working day starts or ends",
+            steps: [
+                RecipeStep { what: "worklog update", why: "reads what is new; safe to run at any time" },
+                RecipeStep {
+                    what: "worklog report",
+                    why: "shows every day since start_date; add `--from <monday>` to see only this week",
+                },
+            ],
+        },
+        Recipe {
+            title: "A number looks off",
+            when: "a line of the report surprises you",
+            steps: [
+                RecipeStep {
+                    what: "worklog explain <day>",
+                    why: "shows which events the hours are based on and how sure each decision is",
+                },
+                RecipeStep {
+                    what: "worklog explain <day> --ticket PROJ-12 --full",
+                    why: "shows every interval of one ticket",
+                },
+            ],
+        },
+        Recipe {
+            title: "Week-end cleanup",
+            when: "there is unresolved or low-confidence time",
+            steps: [
+                RecipeStep {
+                    what: "worklog resolve --from <monday>",
+                    why: "asks you about the unclear blocks; skip those you are not sure about",
+                },
+                RecipeStep { what: "worklog report --from <monday>", why: "shows the week with your decisions in it" },
+            ],
+        },
+        Recipe {
+            title: "Jira stories",
+            when: "you use Jira and want titles, and hours per story",
+            steps: [
+                RecipeStep {
+                    what: "give worklog an API token",
+                    why: "set JIRA_API_TOKEN or token_command; see `worklog help config`",
+                },
+                RecipeStep { what: "worklog jira-sync", why: "stores the titles and the parents of your tickets" },
+                RecipeStep {
+                    what: "worklog report --from <monday> --group-by story",
+                    why: "adds the hours of sub-tasks to their stories",
+                },
+            ],
+        },
+        Recipe {
+            title: "Monthly summary",
+            when: "you want to see where a month went",
+            steps: [
+                RecipeStep { what: "worklog jira-sync", why: "only if you use Jira: gets titles for new tickets" },
+                RecipeStep {
+                    what: "worklog report --from <first> --to <last> --group-by story --totals",
+                    why: "one line per story, most hours first, with its share of the month; leave out `--group-by story` for tickets, add `--csv` for a spreadsheet",
+                },
+            ],
+        },
+        Recipe {
+            title: "By category",
+            when: "you want hours per kind of work",
+            steps: [
+                RecipeStep {
+                    what: "worklog label add PROJ-12 category=backend",
+                    why: "labels a ticket; `worklog label` lists all labels",
+                },
+                RecipeStep {
+                    what: "worklog report --from <first> --to <last> --group-by category --totals",
+                    why: "one line per category; tickets without one are in (no category)",
+                },
+                RecipeStep {
+                    what: "worklog report --from <first> --to <last> --group-by category --exclude category=chore",
+                    why: "leaves out a category; `--filter category=backend` keeps only that one",
+                },
+            ],
+        },
+    ]
+}
+
+/// A table of the database.
+priv struct Layer {
+    table: str
+    holds: str
+    lifetime: str
+    written_by: str
+    read_by: str
+}
+
+priv const LAYERS: [Layer; 6] = [
+    Layer {
+        table: "events",
+        holds: "evidence: commits, prompts and shell commands",
+        lifetime: "never deleted; reading a source again can refresh a prompt's text or a commit's repository",
+        written_by: "ingest, update",
+        read_by: "attribute, update, compute, report, explain, resolve, jira-sync",
+    },
+    Layer {
+        table: "auto_attributions",
+        holds: "decisions by the rules",
+        lifetime: "can be made again at any time; `attribute --all` removes and remakes them all",
+        written_by: "attribute, update",
+        read_by: "all commands that read events, for events without a decision of yours",
+    },
+    Layer {
+        table: "decisions",
+        holds: "your own decisions",
+        lifetime: "permanent; rows are only added, and the last one about an event counts",
+        written_by: "resolve",
+        read_by: "all commands that read events, before the automatic decisions",
+    },
+    Layer {
+        table: "intervals",
+        holds: "how long each event took and what for",
+        lifetime: "disposable; all are replaced each time",
+        written_by: "compute, report, explain, resolve",
+        read_by: "report, explain",
+    },
+    Layer {
+        table: "tickets",
+        holds: "what Jira said about tickets, also that it doesn't have one",
+        lifetime: "a copy; `jira-sync` gets it again",
+        written_by: "jira-sync",
+        read_by: "report, jira-sync",
+    },
+    Layer {
+        table: "labels",
+        holds: "your labels",
+        lifetime: "stay until you change or remove them",
+        written_by: "label",
+        read_by: "report, label",
+    },
+]
+
+priv const SAFETY: [str; 3] = [
+    "No command deletes evidence or your decisions. Labels are the only thing of yours that a command changes or removes.",
+    "Every command can run again without losing work. `attribute --all` can decide differently than before when the config or the events have changed, but never touches your own decisions. An answer in `resolve` can't be taken back.",
+    "For your own SQL there is the view current_attributions: the decision that counts for each event.",
+]
+
+priv const PLACEHOLDERS: str = "The starter config has `<your-..>` wherever it needs a value from you. A command that needs such a value stops and names the setting until you have filled it in."
+
+priv const KEYCHAIN_FIRST: str = "With the macOS Keychain, store the token once. The command asks for it:"
+
+priv const KEYCHAIN_THEN: str = "Then put this below [tracker.jira] in the config:"
+
+/// Stores the token where `KEYCHAIN_COMMAND` finds it.
+priv const KEYCHAIN_STORE: str = "security add-generic-password -s worklog-jira -a \"$$USER\" -w"
