@@ -7,7 +7,7 @@ pub enum Error {
     Newer { found: i64 }
     /// Another program is writing to it.
     Busy
-    /// It has tables, but none of worklog's.
+    /// It has tables, but not worklog's `events`.
     Foreign
     Db(sql.Error)
 }
@@ -26,8 +26,10 @@ priv const MIGRATIONS: [Migration; 3] = [
     Migration { version: 3, script: LABELS },
 ]
 
-/// The tables of all versions. One of them is enough to know a database of worklog's.
-priv const TABLES: [str; 6] = ["events", "auto_attributions", "decisions", "tickets", "intervals", "labels"]
+/// The table that a database of worklog's has at every version. Others have names that are too common, such as `labels`.
+priv const OWN_TABLE: str = "events"
+
+priv const TABLE_NAMES: str = "SELECT name FROM sqlite_master WHERE type = 'table'"
 
 // The view is for people who open the file with `sqlite3`. `current_attributions` in repo.blood has its own query.
 priv const INIT: str = """
@@ -111,30 +113,41 @@ CREATE TABLE labels (
 );
 """
 
+/// Fails when the file at `path` is the database of another program. Unlike `sql.sqlite.Open`, which turns on the WAL,
+/// this only reads, so the file stays as it is, with nothing beside it. A file that can't be read this way passes:
+/// opening it tells what is wrong.
+pub fn check_file(path: str) needs { std.sys.Fs } fails { Error } {
+    let tables: Option<Vec<str>> = try { tables_in(path)? }
+    if tables is .Some(names) && is_foreign(names) { fail .Foreign }
+}
+
+priv fn tables_in(path: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    [row.vals[0].as_str() ?? "" for row in db.query(TABLE_NAMES)?.rows]
+}
+
 /// Brings the database to the newest schema. A step that fails leaves the database as it was before that step.
-/// Refuses one that only has another program's tables.
+/// Refuses the database of another program, or of a newer worklog.
 pub fn migrate() needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
     migrate_to(MIGRATIONS)?
 }
 
 priv fn migrate_to(migrations: [Migration]) needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
+    // Again after `check_file`, which lets a file pass that it can't read. Before the version, because that of another
+    // program's database says nothing about worklog.
+    let tables = sql.column<str>(sql.unsafe_raw(TABLE_NAMES)) catch { e => fail Error.of(e) }
+    if is_foreign(tables) { fail .Foreign }
     let found = sql.sqlite.Sqlite.pragma_i64("user_version") catch { e => fail Error.of(e) }
     if found > migrations[migrations.len() - 1].version { fail .Newer(found) }
-    // Every version of worklog sets the version together with its first tables, so at 0 there are normally none.
-    if found == 0 {
-        let foreign = is_foreign() catch { e => fail Error.of(e) }
-        if foreign { fail .Foreign }
-    }
     for migration in migrations {
         if migration.version > found { run(migration) catch { e => fail Error.of(e) } }
     }
 }
 
-/// Whether the database has tables, and none of worklog's.
-priv fn is_foreign() -> bool needs { sql.Db } fails { sql.Error } {
-    let names = sql.column<str>(sql"SELECT name FROM sqlite_master WHERE type = 'table'")?
-    names.retain { name => !name.starts_with("sqlite_") }
-    !names.is_empty() && !names.any({ name => TABLES.any({ own => own == name }) })
+/// Whether a database with these tables is another program's. One without tables is new.
+priv fn is_foreign(tables: Vec<str>) -> bool {
+    tables.any({ name => !name.starts_with("sqlite_") }) && !tables.any({ name => name == OWN_TABLE })
 }
 
 priv fn run(migration: Migration) needs { sql.Db } fails { sql.Error } {

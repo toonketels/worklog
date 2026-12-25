@@ -34,7 +34,7 @@ priv fn store_message(e: worklog.store.Error) -> str {
     match e {
         .Newer(found) => "a newer worklog has used the database (version $found); update this one",
         .Busy => BUSY.clone(),
-        .Foreign => "the database belongs to another program: it has tables, but none of worklog's. Use another path",
+        .Foreign => "the database belongs to another program: it has tables, but not worklog's. Use another path",
         .Db(cause) => match cause {
             .Busy | .Timeout => BUSY.clone(),
             .Decode => "the database holds a value that worklog can't read",

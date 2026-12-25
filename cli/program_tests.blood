@@ -874,10 +874,40 @@ test "a database that can't be used is told in words" {
         assert go("report") == refused("a newer worklog has used the database (version 99); update this one")
 
         provide { sql.sqlite.Open("/home/ada/other.db", .{}) } { sql.exec_script("CREATE TABLE contacts (name TEXT)")? }
-        assert go("compute --db /home/ada/other.db") == refused("the database belongs to another program: it has tables, but none of worklog's. Use another path")
+        assert go("compute --db /home/ada/other.db") == refused("the database belongs to another program: it has tables, but not worklog's. Use another path")
 
         std.sys.write_text("/home/ada/file", "x")?
         assert go("report --db /home/ada/file/x.db").code == 1
+    }
+}
+
+test "a database of another program stays as it was, with nothing beside it" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Stdio.Capture, std.os.Libc,
+        std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        for mode in ["DELETE", "WAL"] {
+            for version in ["0", "3", "99"] {
+                let t = std.r#test.TempDir.with_prefix("program")?
+                defer std.r#test.TempDir.close_quiet(move t)
+                let db = t.join("other.db")?
+                provide { sql.sqlite.Open(db, .{}) } {
+                    sql.exec_script("CREATE TABLE labels (name TEXT); INSERT INTO labels VALUES ('x'); PRAGMA user_version = $version")?
+                    sql.sqlite.Sqlite.pragma_exec("journal_mode = $mode")?
+                    // Everything into the file itself, so that the other two can go.
+                    if mode == "WAL" { let _ = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)? }
+                }
+                for end in ["-wal", "-shm"] { let _ = try std.sys.Fs.remove("$db$end") }
+                let before = std.sys.Fs.read(db)?
+                // 1 without a WAL, 2 with one.
+                assert before[18] == (if mode == "WAL" { 2 } else { 1 })
+                assert go_with(on_disk(t.path(), "compute", db)?, "") == refused(Fault.Store(.Foreign).message())
+                assert std.sys.Fs.read(db)? == before
+                let names = [entry.name.clone() for entry in std.sys.Fs.list(t.path())?]
+                names.sort()
+                assert names == ["config.toml", "other.db"]
+            }
+        }
     }
 }
 

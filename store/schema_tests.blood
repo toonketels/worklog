@@ -71,6 +71,42 @@ test "a database with only the tables of another program is refused and stays as
     }
 }
 
+test "a table with one of worklog's names is not enough, at any version" {
+    for version in 0..5 {
+        provide { sql.sqlite.Memory } {
+            sql.exec_script("CREATE TABLE labels (id INTEGER PRIMARY KEY, name TEXT); PRAGMA user_version = $version")?
+            assert (try migrate()) is .Err(.Foreign)
+            assert sql.sqlite.Sqlite.pragma_i64("user_version")? == version.to_i64()
+            assert sql.column<str>(sql"SELECT name FROM sqlite_master")? == ["labels"]
+        }
+    }
+}
+
+test "the check of a file refuses only the database of another program, as migrating does" {
+    provide { std.sys.MemFs } {
+        let scripts = [
+            ("CREATE TABLE contacts (name TEXT)", false),
+            ("CREATE TABLE contacts (name TEXT); PRAGMA user_version = 3", false),
+            ("${INIT};PRAGMA user_version = 1", true),
+            ("${INIT};$INTERVAL_EVENTS;PRAGMA user_version = 2", true),
+            ("${INIT};$INTERVAL_EVENTS;$LABELS;PRAGMA user_version = 3", true),
+            ("PRAGMA user_version = 0", true),
+        ]
+        for i in 0..scripts.len() {
+            let path = "/$i.db"
+            let is_fine = scripts[i].1
+            provide { sql.sqlite.Open(path, .{}) } { sql.exec_script(scripts[i].0)? }
+            assert (try check_file(path)).is_ok() == is_fine
+            provide { sql.sqlite.Open(path, .{}) } { assert (try migrate()).is_ok() == is_fine }
+        }
+        // Opening such a file tells what is wrong with it, if anything.
+        std.sys.write_text("/empty.db", "")?
+        std.sys.write_text("/text.db", "This is a text, and no database at all.\n")?
+        for path in ["/empty.db", "/text.db", "/none.db"] { check_file(path)? }
+        assert !std.sys.Fs.exists("/none.db")?
+    }
+}
+
 test "a table of your own in worklog's database is no reason to refuse it" {
     // At every version that a worklog has left behind.
     for last in 1..4 {

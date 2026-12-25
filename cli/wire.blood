@@ -99,6 +99,7 @@ needs {
     // Before the status line, because the token command can write to the terminal or ask the user for a password there.
     let login = login_for(job, c)?
     let mode = prepare_database(path)?
+    worklog.store.check_file(path) catch { e => fail .Store(e) }
     // Inside, a failure of the command. Outside, one of opening the database.
     let out: Result<Result<(), Fault>, sql.Error> = try {
         provide { DatabaseFiles(mode) } {
