@@ -1,0 +1,259 @@
+namespace worklog.cli
+
+priv const CLEAR: str = "\r\x1b[2K"
+
+/// Copies each write to stderr to stdout, between brackets, and then fails it.
+priv layer BrokenErr: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } {
+        copy_and_fail(bytes)?
+    }
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } {
+        copy_and_fail(bytes)?
+    }
+    ..
+}
+
+priv fn copy_and_fail(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let copy = std.bytes.Bytes.new()
+    copy.push_str("[")
+    copy.push_bytes(bytes)
+    copy.push_str("]")
+    std.sys.Stdio.write_out(copy)?
+    fail std.sys.io(.BrokenPipe, "<stderr>")
+}
+
+priv fn sleep_ms(n: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(n))
+}
+
+/// Waits until `text` is on stdout or stderr. Gives up after five seconds.
+priv fn await_written(text: str) -> bool needs { std.sys.Clock, std.sys.Stdio.CaptureControl } {
+    for _ in 0..1000 {
+        if (std.sys.Stdio.Capture.stdout_text() ?? "").contains(text) { return true }
+        if (std.sys.Stdio.Capture.stderr_text() ?? "").contains(text) { return true }
+        sleep_ms(5)
+    }
+    false
+}
+
+priv fn shown(steps: Vec<Step>, frame: u64, seconds: u64, width: u64) -> str {
+    let text = worklog.core.plain([status_line("ingesting", steps, frame, seconds, width)])
+    text[0..text.len() - 1].clone()
+}
+
+priv fn three_steps() -> Vec<Step> {
+    [
+        Step { name: "git", state: .Running, done: 12, total: 38 },
+        Step { name: "zsh", state: .Done },
+        Step { name: "claude", state: .Waiting },
+    ]
+}
+
+test "the line shows each step's state" {
+    assert shown(three_steps(), 0, 67, 0) == "⠋ ingesting   git 12/38 ⠋   zsh ✓   claude ·   1:07"
+    assert shown(three_steps(), 0, 67, 20) == "⠋ ingesting   git 1…"
+}
+
+test "only a step with a total shows counts, until it is done" {
+    let steps: Vec<Step> = [Step { name: "a", state: .Running, done: 3 }, Step { name: "b", state: .Done, done: 5, total: 5 }]
+    assert shown(steps, 0, 0, 0) == "⠋ ingesting   a ⠋   b ✓   0:00"
+}
+
+test "the spinner turns" {
+    let turns = [shown([], frame, 0, 0) for frame in 0..11]
+    let frames = [turn.split(" ")[0].clone() for turn in turns]
+    assert frames == ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "⠋"]
+    assert shown([], std.u64.MAX, 0, 0).ends_with("ingesting   0:00")
+}
+
+test "the time gets hours when it needs them" {
+    assert shown([], 0, 9, 0).ends_with("   0:09")
+    assert shown([], 0, 3599, 0).ends_with("   59:59")
+    assert shown([], 0, 3600, 0).ends_with("   1:00:00")
+    assert shown([], 0, 36_754, 0).ends_with("   10:12:34")
+}
+
+test "a cut line is as wide as allowed" {
+    let whole = shown(three_steps(), 0, 67, 0)
+    let len = std.text.char_count(whole)
+    for width in 1..len {
+        let cut = shown(three_steps(), 0, 67, width)
+        assert std.text.char_count(cut) == width
+        assert cut.ends_with("…")
+        assert whole.starts_with(cut[0..cut.len() - "…".len()])
+    }
+    assert shown(three_steps(), 0, 67, 1) == "…"
+    assert shown(three_steps(), 0, 67, 2) == "⠋…"
+    assert shown(three_steps(), 0, 67, len) == whole
+}
+
+test "control characters in a name become spaces" {
+    let steps: Vec<Step> = [Step { name: "a\nb\x1b[2Jc\u{7f}d\u{9b}é", state: .Waiting }]
+    assert shown(steps, 0, 0, 0) == "⠋ ingesting   a b [2Jc d é ·   0:00"
+}
+
+test "the status line leaves the last column free" {
+    assert line_width(80) == 79
+    assert line_width(2) == 1
+    // Width 0 would mean no limit.
+    assert line_width(1) == 1
+    // Some terminals don't know their size and say 0.
+    assert line_width(0) == 0
+}
+
+test "the board keeps the state of each step" {
+    provide { worklog.core.Progress.Board("ingesting", ["git", "zsh"]) } {
+        assert ProgressBoard.verb() == "ingesting"
+        assert ProgressBoard.steps() == [Step { name: "git", state: .Waiting }, Step { name: "zsh", state: .Waiting }]
+        worklog.core.Progress.step("zsh", 1, 4)
+        worklog.core.Progress.step("extra", 0, 2)
+        worklog.core.Progress.finish("other")
+        assert ProgressBoard.steps() == [
+            Step { name: "git", state: .Waiting }, Step { name: "zsh", state: .Running, done: 1, total: 4 },
+            Step { name: "extra", state: .Running, done: 0, total: 2 }, Step { name: "other", state: .Done },
+        ]
+        worklog.core.Progress.finish("zsh")
+        assert ProgressBoard.steps()[1].state == .Done
+        assert ProgressBoard.steps().len() == 4
+    }
+}
+
+test "the board can be read while another task writes" {
+    provide { worklog.core.Progress.Board("ingesting", ["git"]), std.tasks.PoolTasks } {
+        let ordered = scope {
+            let writer = fork {
+                for i in 1..=2000 { worklog.core.Progress.step("git", i, i * 2) }
+            }
+            let last = 0
+            let ordered = true
+            for _ in 0..2000 {
+                let step = ProgressBoard.steps()[0].clone()
+                if step.done < last || step.total != step.done * 2 { ordered = false }
+                last = step.done
+            }
+            std.tasks.Task.join_ok(move writer)
+            ordered
+        }
+        assert ordered
+        assert ProgressBoard.steps() == [Step { name: "git", state: .Running, done: 2000, total: 4000 }]
+    }
+}
+
+test "the status line follows the work and is cleared at the end" {
+    provide {
+        worklog.core.Progress.Board("busy", ["git"]), std.tasks.PoolTasks, std.sys.Stdio.Capture,
+        std.sys.Clock.Live, std.os.Libc,
+    } {
+        let done = std.sync.WaitFlag.new()
+        let drawn = scope {
+            let t = fork { draw_status(done, .Some(.Plain)) }
+            let waiting = await_written("busy   git ·   0:0")
+            worklog.core.Progress.step("git", 1, 2)
+            let running = await_written("busy   git 1/2 ")
+            worklog.core.Progress.finish("git")
+            let finished = await_written("busy   git ✓")
+            done.notify_all()
+            std.tasks.Task.join_ok(move t)
+            waiting && running && finished
+        }
+        std.sync.WaitFlag.close(move done)
+        assert drawn
+        let out = std.sys.Stdio.Capture.stderr_text()?
+        assert out.starts_with("\r⠋ busy   git ·")
+        assert out.contains("\r⠙ busy")
+        assert out.ends_with(CLEAR)
+        let drawing = out[0..out.len() - CLEAR.len()].clone()
+        let frames = drawing.split("\r")
+        for i in 1..frames.len() { assert frames[i].ends_with("\x1b[K") }
+        // Without colour the only codes are those that clear.
+        assert out.split("\x1b").len() == out.split("\x1b[K").len() + 1
+    }
+}
+
+test "the status line uses the theme" {
+    provide {
+        worklog.core.Progress.Board("busy", []), std.tasks.PoolTasks, std.sys.Stdio.Capture, std.sys.Clock.Live,
+        std.os.Libc,
+    } {
+        let done = std.sync.WaitFlag.new()
+        let drawn = scope {
+            let t = fork { draw_status(done, .Some(.Basic)) }
+            let drawn = await_written("\x1b[36m⠋\x1b[0m")
+            done.notify_all()
+            std.tasks.Task.join_ok(move t)
+            drawn
+        }
+        std.sync.WaitFlag.close(move done)
+        assert drawn
+    }
+}
+
+test "without a theme nothing is drawn" {
+    provide {
+        worklog.core.Progress.Board("busy", ["git"]), std.tasks.PoolTasks, std.sys.Stdio.Capture,
+        std.sys.Clock.Live, std.os.Libc,
+    } {
+        let done = std.sync.WaitFlag.new()
+        scope {
+            let t = fork { draw_status(done, .None) }
+            sleep_ms(300)
+            done.notify_all()
+            std.tasks.Task.join_ok(move t)
+        }
+        std.sync.WaitFlag.close(move done)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "quick work draws nothing and doesn't wait for the status line" {
+    provide {
+        worklog.core.Progress.Board("busy", ["git"]), std.tasks.PoolTasks, std.sys.Stdio.Capture,
+        std.sys.Clock.Live, std.os.Libc,
+    } {
+        let done = std.sync.WaitFlag.new()
+        let waited = scope {
+            let t = fork { draw_status(done, .Some(.Full)) }
+            sleep_ms(20)
+            let before = std.sys.Clock.now()
+            done.notify_all()
+            std.tasks.Task.join_ok(move t)
+            std.sys.Clock.now() - before
+        }
+        std.sync.WaitFlag.close(move done)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        // Sleeping through the first 200 ms would take 180.
+        assert waited < 150_000_000
+    }
+}
+
+test "a broken stderr doesn't stop the status line, and a frame is one write" {
+    provide {
+        worklog.core.Progress.Board("busy", []), std.tasks.PoolTasks, std.sys.Stdio.Capture, BrokenErr,
+        std.sys.Clock.Live, std.os.Libc,
+    } {
+        let done = std.sync.WaitFlag.new()
+        let went_on = scope {
+            let t = fork { draw_status(done, .Some(.Plain)) }
+            let went_on = await_written("⠙ busy")
+            done.notify_all()
+            std.tasks.Task.join_ok(move t)
+            went_on
+        }
+        std.sync.WaitFlag.close(move done)
+        assert went_on
+        let writes = std.sys.Stdio.Capture.stdout_text()?
+        assert writes.starts_with("[\r⠋ busy   0:00\x1b[K]")
+        assert writes.ends_with("[$CLEAR]")
+    }
+}
+
+test "a status line needs a terminal that can redraw" {
+    let cases = [(true, "xterm", true), (true, "dumb", false), (false, "xterm", false)]
+    for (tty, term, enabled) in cases {
+        let env = std.sys.EnvMap.from([("TERM", term.clone()), ("NO_COLOR", "1")])?
+        provide { std.sys.Env.Fixed(move env), std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.set_tty(tty)
+            assert status_enabled() == enabled
+        }
+    }
+}

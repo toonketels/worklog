@@ -1,0 +1,108 @@
+namespace worklog.cli
+
+/// How much colour output gets.
+@derive(Copy, Eq, Show)
+pub enum Theme {
+    /// No colour codes at all.
+    Plain
+    /// The basic terminal colours.
+    Basic
+    /// The basic colours, and a title that fades from orange to pink.
+    Full
+}
+
+@derive(Copy)
+priv struct Rgb {
+    r: i64
+    g: i64
+    b: i64
+}
+
+priv const RESET: str = "\x1b[0m"
+
+priv const FADE_FROM: Rgb = Rgb { r: 255, g: 170, b: 60 }
+priv const FADE_TO: Rgb = Rgb { r: 255, g: 90, b: 140 }
+priv const FADE_COLUMNS: u64 = 24
+
+/// The theme for what is written to `fd`, 1 for output and 2 for errors.
+/// `.Never` is what `--no-color` asks for, and `.Always` gives colour wherever the output goes.
+pub fn pick_theme(color: std.sys.ColorMode, fd: i32) -> Theme needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    if !color.is_enabled(fd) { return .Plain }
+    // `FORCE_COLOR` would otherwise colour a pipe, and piped output must stay the same bytes.
+    if color is .Auto && (is_dumb() || !std.sys.Stdio.is_tty(fd)) { return .Plain }
+    let depth = std.sys.Env.var("COLORTERM") ?? ""
+    if depth == "truecolor" || depth == "24bit" { .Full } else { .Basic }
+}
+
+/// Whether the terminal understands no codes.
+priv fn is_dumb() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("TERM") ?? "") == "dumb"
+}
+
+/// The text of the lines in the colours of `t`, each followed by a line break.
+pub fn paint(lines: Vec<worklog.core.Line>, t: Theme) -> str {
+    let out = ""
+    for line in lines {
+        out.push(paint_line(line, t))
+        out.push("\n")
+    }
+    out
+}
+
+/// One painted line, without a line break.
+priv fn paint_line(line: worklog.core.Line, t: Theme) -> str {
+    let out = ""
+    let column = 0
+    for span in line.spans {
+        let code = role_code(span.role)
+        if t == .Plain || code == "" || span.text.is_empty() {
+            out.push(span.text)
+        } else if t == .Full && span.role == .Title {
+            push_faded(mut out, span.text, column)
+            out.push(RESET)
+        } else {
+            out.push("\x1b[${code}m${span.text}$RESET")
+        }
+        column += std.text.char_count(span.text)
+    }
+    out
+}
+
+/// The parameters of the colour code for a role. Empty for text that stays as it is.
+priv fn role_code(role: worklog.core.Role) -> str {
+    match role {
+        .Title => "1",
+        .Heading => "1",
+        .Value => "",
+        .Muted => "2",
+        .Command => "36",
+        .Ok => "32",
+        .Refused => "31",
+        .Unknown => "33",
+    }
+}
+
+/// Adds `text`, which starts at `column`, with a colour for each character.
+priv fn push_faded(mut out: str, text: str, column: u64) {
+    let at = column
+    for c in text.chars() {
+        let color = fade(at)
+        out.push("\x1b[1;38;2;${color.r};${color.g};${color.b}m")
+        out.push_scalar(c)
+        at += 1
+    }
+}
+
+/// The colour of a title at `column`. The last column of the fade and all after it are the same.
+priv fn fade(column: u64) -> Rgb {
+    Rgb {
+        r: mix(FADE_FROM.r, FADE_TO.r, column),
+        g: mix(FADE_FROM.g, FADE_TO.g, column),
+        b: mix(FADE_FROM.b, FADE_TO.b, column),
+    }
+}
+
+priv fn mix(from: i64, to: i64, column: u64) -> i64 {
+    let last = FADE_COLUMNS - 1
+    from + (to - from) * std.num.min(column, last).to_i64() / last.to_i64()
+}

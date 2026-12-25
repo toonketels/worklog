@@ -1,0 +1,109 @@
+namespace worklog.cli
+
+priv fn span(text: str, role: worklog.core.Role) -> worklog.core.Span {
+    worklog.core.Span { text: text.clone(), role }
+}
+
+priv fn line(text: str, role: worklog.core.Role) -> worklog.core.Line {
+    worklog.core.Line { spans: [span(text, role)] }
+}
+
+/// `text` without its colour codes.
+priv fn strip(text: str) -> str {
+    let parts = text.split("\x1b[")
+    let out = parts[0].clone()
+    for i in 1..parts.len() {
+        let end = parts[i].find("m") ?? 0
+        out.push(parts[i][end + 1..parts[i].len()])
+    }
+    out
+}
+
+/// One span in every role, over two lines.
+priv fn samples() -> Vec<worklog.core.Line> {
+    [
+        worklog.core.Line {
+            spans: [
+                span("a título longer than the fade is", .Title), span("", .Heading), span(" b", .Heading),
+                span(" c", .Value), span(" d", .Muted),
+            ],
+        },
+        worklog.core.Line { spans: [] },
+        worklog.core.Line { spans: [span("e ", .Command), span("✓", .Ok), span("f", .Refused), span("g", .Unknown)] },
+    ]
+}
+
+/// The theme for output 1 with these variables.
+priv fn themed(tty: bool, color: std.sys.ColorMode, vars: [(str, str)]) -> Theme
+needs { std.os.Libc } fails { std.Malformed } {
+    let env = std.sys.EnvMap.from(vars)?
+    provide { std.sys.Env.Fixed(move env), std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(tty)
+        pick_theme(color, 1)
+    }
+}
+
+test "plain paint is the plain text" {
+    let painted = paint(samples(), .Plain)
+    assert painted == worklog.core.plain(samples())
+    assert !painted.contains("\x1b")
+}
+
+test "without its codes painted text is the plain text" {
+    for theme in [Theme.Basic, Theme.Full] {
+        let painted = paint(samples(), theme)
+        assert painted.contains("\x1b[")
+        assert strip(painted) == worklog.core.plain(samples())
+    }
+}
+
+test "a role has its colour, and every coloured span ends with a reset" {
+    assert paint([line("x", .Title)], .Basic) == "\x1b[1mx\x1b[0m\n"
+    for theme in [Theme.Basic, Theme.Full] {
+        assert paint([line("x", .Heading)], theme) == "\x1b[1mx\x1b[0m\n"
+        assert paint([line("x", .Muted)], theme) == "\x1b[2mx\x1b[0m\n"
+        assert paint([line("x", .Refused)], theme) == "\x1b[31mx\x1b[0m\n"
+        assert paint([line("x", .Ok)], theme) == "\x1b[32mx\x1b[0m\n"
+        assert paint([line("x", .Unknown)], theme) == "\x1b[33mx\x1b[0m\n"
+        assert paint([line("x", .Command)], theme) == "\x1b[36mx\x1b[0m\n"
+    }
+}
+
+test "values and empty spans get no codes" {
+    assert paint([line("x", .Value), line("", .Title), line("", .Ok)], .Full) == "x\n\n\n"
+}
+
+test "a full title fades over 24 columns" {
+    let painted = paint([line("é2345678901234567890123456", .Title)], .Full)
+    assert painted.starts_with("\x1b[1;38;2;255;170;60mé\x1b[1;38;2;255;")
+    let last = "\x1b[1;38;2;255;90;140m"
+    assert painted.ends_with("${last}4${last}5${last}6\x1b[0m\n")
+    assert painted.split(last).len() == 4
+}
+
+test "a terminal gets the colours it can show" {
+    provide { std.os.Libc } {
+        assert themed(true, .Auto, [("TERM", "xterm")])? == .Basic
+        assert themed(true, .Auto, [("TERM", "xterm"), ("COLORTERM", "")])? == .Basic
+        assert themed(true, .Auto, [("TERM", "xterm"), ("COLORTERM", "truecolor")])? == .Full
+        assert themed(true, .Auto, [("TERM", "xterm"), ("COLORTERM", "24bit")])? == .Full
+    }
+}
+
+test "colour is off when it is unwanted or can't be shown" {
+    provide { std.os.Libc } {
+        assert themed(true, .Never, [("COLORTERM", "truecolor")])? == .Plain
+        assert themed(true, .Auto, [("COLORTERM", "truecolor"), ("NO_COLOR", "1")])? == .Plain
+        assert themed(true, .Auto, [("COLORTERM", "truecolor"), ("NO_COLOR", "")])? == .Full
+        assert themed(true, .Auto, [("COLORTERM", "truecolor"), ("TERM", "dumb")])? == .Plain
+        assert themed(false, .Auto, [("COLORTERM", "truecolor")])? == .Plain
+    }
+}
+
+test "a forced colour changes neither piped output nor a dumb terminal" {
+    provide { std.os.Libc } {
+        assert themed(false, .Auto, [("FORCE_COLOR", "1")])? == .Plain
+        assert themed(false, .Auto, [("CLICOLOR_FORCE", "1")])? == .Plain
+        assert themed(true, .Auto, [("FORCE_COLOR", "1"), ("TERM", "dumb")])? == .Plain
+    }
+}

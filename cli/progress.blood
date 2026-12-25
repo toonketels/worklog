@@ -1,0 +1,182 @@
+namespace worklog.cli
+
+/// How far a step is.
+@derive(Copy, Eq, Show)
+pub enum Step.State {
+    Waiting
+    Running
+    Done
+}
+
+/// A part of a command's work.
+@derive(Eq, Show)
+pub struct Step {
+    pub name: str
+    pub state: Step.State
+    pub done: u64 = 0
+    /// 0 when the amount of work isn't known.
+    pub total: u64 = 0
+}
+
+/// What a command is doing, for the task that draws it.
+pub shareable service ProgressBoard {
+    /// Every step so far, in the order they are shown.
+    fn steps() -> Vec<Step>;
+    /// What the command does, such as `ingesting`.
+    fn verb() -> str;
+}
+
+/// Keeps what the work reports. `steps` names those known up front; others are added when they report.
+pub layer worklog.core.Progress.Board(verb: str, steps: Vec<str>): worklog.core.Progress, ProgressBoard {
+    let state: std.sync.Shared<std.sync.Mutex<Vec<Step>>> = waiting(steps)
+
+    fn step(name: str, done: u64, total: u64) {
+        let now = Step { name: name.clone(), state: .Running, done, total }
+        std.sync.Shared.with_mutex(state) { mut all => put(mut all, move now) }
+    }
+    fn finish(name: str) {
+        let now = Step { name: name.clone(), state: .Done }
+        std.sync.Shared.with_mutex(state) { mut all => put(mut all, move now) }
+    }
+    fn steps() -> Vec<Step> {
+        std.sync.Shared.with_mutex(state) { mut all => all.clone() }
+    }
+    fn verb() -> str {
+        verb.clone()
+    }
+}
+
+/// Blood 0.0.19 refuses this as nested calls in the layer itself.
+priv fn waiting(names: Vec<str>) -> std.sync.Shared<std.sync.Mutex<Vec<Step>>> {
+    let steps = [Step { name: name.clone(), state: .Waiting } for name in names]
+    std.sync.Shared.new_mutex(move steps)
+}
+
+/// Replaces the step with the same name, or adds `step` at the end.
+priv fn put(mut all: Vec<Step>, move step: Step) {
+    for i in 0..all.len() {
+        if all[i].name == step.name {
+            all[i] = move step
+            return
+        }
+    }
+    all.push(move step)
+}
+
+priv const SPINNER: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+priv const GAP: str = "   "
+
+/// The line that shows how far a command is. `frame` turns the spinner, and `seconds` is how long the
+/// command has been running. A line of more than `width` characters is cut; 0 is no limit.
+pub fn status_line(verb: str, steps: Vec<Step>, frame: u64, seconds: u64, width: u64) -> worklog.core.Line {
+    let spinner = SPINNER[frame % SPINNER.len()]
+    let spans: Vec<worklog.core.Span> = [span_of(spinner, .Command), span_of(" ", .Value), span_of(one_line(verb), .Heading)]
+    for step in steps {
+        spans.push(span_of("$GAP${one_line(step.name)} ", .Value))
+        if step.state != .Done && step.total > 0 {
+            spans.push(span_of("${step.done}/${step.total} ", .Muted))
+        }
+        spans.push(match step.state {
+            .Waiting => span_of("·", .Muted),
+            .Running => span_of(spinner, .Command),
+            .Done => span_of("✓", .Ok),
+        })
+    }
+    spans.push(span_of("$GAP${clock(seconds)}", .Muted))
+    worklog.core.Line { spans: cut(spans, width) }
+}
+
+priv fn span_of(text: str, role: worklog.core.Role) -> worklog.core.Span {
+    worklog.core.Span { text: text.clone(), role }
+}
+
+/// `text` with a space for each control character, which could move the cursor or break the line.
+priv fn one_line(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let is_control = c < 0x20 || (c >= 0x7f && c < 0xa0)
+        out.push_scalar(if is_control { 0x20 } else { c })
+    }
+    out
+}
+
+/// `1:07`, or `1:00:07` from an hour on.
+priv fn clock(seconds: u64) -> str {
+    let minutes = seconds / 60
+    let tail = two_digits(seconds % 60)
+    if minutes < 60 { "$minutes:$tail" } else { "${minutes / 60}:${two_digits(minutes % 60)}:$tail" }
+}
+
+priv fn two_digits(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// The first `width` characters of the spans, the last one `…` when something is left out.
+priv fn cut(spans: Vec<worklog.core.Span>, width: u64) -> Vec<worklog.core.Span> {
+    let len = 0
+    for span in spans { len += std.text.char_count(span.text) }
+    if width == 0 || len <= width { return spans.clone() }
+    let kept: Vec<worklog.core.Span> = []
+    let left = width - 1
+    for span in spans {
+        if left == 0 { break }
+        let text = ""
+        for c in span.text.chars() {
+            if left == 0 { break }
+            text.push_scalar(c)
+            left -= 1
+        }
+        kept.push(worklog.core.Span { text, role: span.role })
+    }
+    kept.push(span_of("…", .Muted))
+    kept
+}
+
+priv const STDERR: i32 = 2
+/// Work that ends sooner shows nothing, so quick commands don't flicker.
+priv const FIRST_DRAW_NS: u64 = 200_000_000
+priv const REDRAW_NS: u64 = 100_000_000
+priv const NS_PER_SECOND: u64 = 1_000_000_000
+
+/// Draws the status line on stderr until `done` is notified, and then clears it. Without a theme it
+/// draws nothing. A write that fails is ignored: the work matters more than this line.
+pub fn draw_status(done: std.sync.WaitFlag, theme: Option<Theme>)
+needs { ProgressBoard, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    let .Some(t) = theme else { return }
+    let start = std.sys.Clock.now()
+    if done.wait_timeout(FIRST_DRAW_NS) { return }
+    let frame = 0
+    while true {
+        let seconds = (std.sys.Clock.now() - start) / NS_PER_SECOND
+        let line = status_line(ProgressBoard.verb(), ProgressBoard.steps(), frame, seconds, terminal_width())
+        // Clearing after the text, not before it, keeps the line from flickering.
+        write_status("\r${paint_line(line, t)}\x1b[K")
+        if done.wait_timeout(REDRAW_NS) { break }
+        frame += 1
+    }
+    write_status("\r\x1b[2K")
+}
+
+priv fn write_status(text: str) needs { std.sys.Stdio } {
+    // An ordinary write would end the program when nobody reads stderr any more.
+    std.sys.Stdio.write_err_bytes_no_sigpipe(text) ?? ()
+}
+
+/// The most characters a line may have now. The window can change size at any time.
+priv fn terminal_width() -> u64 needs { std.os.Libc } {
+    match (try std.os.term_winsize(STDERR)) {
+        .Ok(size) => line_width(size.cols.to_u64()),
+        .Err(_) => 0,
+    }
+}
+
+/// The most characters on a line of `columns`: one less, because some terminals wrap after the last.
+/// 0, when the terminal doesn't know its size, is no limit.
+priv fn line_width(columns: u64) -> u64 {
+    if columns < 2 { columns } else { columns - 1 }
+}
+
+/// Whether a status line can be shown: stderr is a terminal that can redraw a line.
+pub fn status_enabled() -> bool needs { std.sys.Stdio, std.sys.Env } {
+    std.sys.Stdio.is_tty(STDERR) && !is_dumb()
+}
