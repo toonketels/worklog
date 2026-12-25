@@ -140,7 +140,7 @@ priv fn statements(script: str) -> Vec<str> {
     [part.trim() for part in script.split(";") if !part.trim().is_empty()]
 }
 
-/// Only `Busy` is something the user can act on, by trying again.
-priv fn Error.of(e: sql.Error) -> Error {
+/// What a failed query means for the user. Only `Busy` is something they can act on, by trying again.
+pub fn Error.of(e: sql.Error) -> Error {
     if e is .Busy { .Busy } else { .Db(e) }
 }

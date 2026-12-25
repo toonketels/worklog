@@ -1,0 +1,86 @@
+namespace worklog.cli
+
+/// Runs git without the settings of the machine and its user, and as Ada Example.
+priv layer AdaGit(move path: str): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let plain = cmd.clone()
+        let env: Vec<str> = [
+            "PATH=$path",
+            "GIT_CONFIG_GLOBAL=/dev/null",
+            "GIT_CONFIG_NOSYSTEM=1",
+            "GIT_AUTHOR_NAME=Ada Example",
+            "GIT_AUTHOR_EMAIL=ada@example.com",
+            "GIT_COMMITTER_NAME=Ada Example",
+            "GIT_COMMITTER_EMAIL=ada@example.com",
+        ]
+        if plain.env is .Some(more) { env.append_cloned(more) }
+        plain.env = .Some(env)
+        std.sys.Process.run_status(plain)?
+    }
+    ..
+}
+
+priv fn git(dir: str, date: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    cmd.args = args.clone()
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(["GIT_AUTHOR_DATE=$date", "GIT_COMMITTER_DATE=$date"])
+    assert std.sys.Process.run_status(cmd)?.status is .Code(0)
+}
+
+/// The report for May 2026, as CSV.
+priv fn csv(view: worklog.core.View) -> str needs { sql.Db } fails { sql.Error, std.Malformed } {
+    let rows = worklog.store.intervals_between(day("2026-05-01")?, day("2026-05-31")?)?
+    let options = worklog.core.ReportOptions { format: .Csv, view }
+    worklog.core.plain(
+        worklog.core.render_report(rows, worklog.store.all_tickets()?, worklog.store.all_labels()?, options),
+    )
+}
+
+test "from git, prompts and shell history to hours per ticket" {
+    provide { std.sys.SystemEnv } {
+        let path = std.sys.Env.var("PATH") ?? ""
+        provide { std.sys.SystemFs, std.sys.SystemProcess, AdaGit(move path), std.sys.Clock.Fixed, worklog.core.Progress.Null, sql.sqlite.Memory } {
+            let t = std.r#test.TempDir.with_prefix("golden")?
+            defer std.r#test.TempDir.close_quiet(move t)
+
+            let repo = t.join("code/alpha")?
+            std.sys.Fs.make_dir_all(repo)?
+            git(repo, "2026-05-04T09:00:00Z", ["init", "-q", "-b", "main"])?
+            git(repo, "2026-05-04T09:00:00Z", ["commit", "-q", "--allow-empty", "-m", "PROJ-5: first draft"])?
+            git(repo, "2026-05-04T09:30:00Z", ["commit", "-q", "--allow-empty", "-m", "second draft"])?
+            // 2026-05-04T09:10:00Z
+            std.sys.write_text(t.join("history")?, ": 1777885800:0;ls\n")?
+            std.sys.Fs.make_dir_all(t.join("projects/-w-alpha")?)?
+            let prompt = r#"{"type":"user","timestamp":"2026-05-05T14:00:00.000Z","sessionId":"s1","uuid":"u1","cwd":"/w/alpha","message":{"role":"user","content":"start with PROJ-6 today"}}"#
+            std.sys.write_text(t.join("projects/-w-alpha/s1.jsonl")?, "$prompt\n")?
+
+            let c = settings_in("Etc/UTC", """
+                [sources.git]
+                roots = ["${t.join("code")?}"]
+                author = "Ada"
+                [sources.claude]
+                projects_dir = "${t.join("projects")?}"
+                [sources.zsh]
+                history = "${t.join("history")?}"
+                """)?
+            provide { worklog.core.Sources.BuiltIn(c.git.clone(), c.claude.clone(), c.zsh.clone()) } {
+                worklog.store.migrate()?
+                assert missing_paths(worklog.core.Sources.list()) == []
+                let (scanned, attributed) = run_update(c, day("2026-05-01")?)?
+                assert scanned == counts([("git", 2), ("claude", 1), ("zsh", 1)])
+                assert attributed == 3
+                assert run_compute(c)? == 4
+            }
+
+            assert csv(.PerDay)? == "day,ticket,status,hours\n2026-05-04,PROJ-5,ticket,0.8\n2026-05-04,,total,0.8\n2026-05-05,PROJ-6,ticket,0.3\n2026-05-05,,total,0.3\n"
+            // 1.0 and not 0.8 + 0.3: the total and the percentages come from seconds.
+            assert csv(.Totals)? == "ticket,status,hours,percent\nPROJ-5,ticket,0.8,75\nPROJ-6,ticket,0.3,25\n,total,1.0,100\n"
+
+            let judged = worklog.core.judge(worklog.store.all_events()?, worklog.store.current_attributions()?)
+            let bs = worklog.core.blocks(move judged, c.gap, c.pad)
+            assert bs.len() == 2
+            assert worklog.core.resolve_queue(bs, c.zone()?, day("2026-05-01")?, day("2026-05-31")?) == []
+        }
+    }
+}

@@ -1,0 +1,206 @@
+namespace worklog.cli
+
+/// Why a command can't do its work.
+@derive(Eq)
+pub enum Fault {
+    Config(Config.Error)
+    /// Every failure of the database, so that `Busy` is one case.
+    Store(worklog.store.Error)
+    Source(worklog.core.Sources.Error)
+    /// The arguments don't make sense.
+    Usage { message: str }
+    Tracker { message: str }
+    Io(std.sys.IoError)
+}
+
+/// How many events a scan of a source found, stored before or not.
+@derive(Eq, Show)
+pub struct SourceCount {
+    pub name: str
+    pub scanned: u64
+}
+
+/// The source that has settings of its own to check.
+priv const GIT_SOURCE: str = "git"
+
+// The names under which the steps report their progress. Scans report under the name of their source.
+priv const SAVING: str = "saving"
+priv const RULES: str = "rules"
+priv const EVENTS: str = "events"
+priv const BLOCKS: str = "blocks"
+
+/// The configured paths that don't exist, each as its source and the path. One that can't be reached for
+/// another reason is not missing.
+pub fn missing_paths(sources: Vec<worklog.core.Sources.Info>) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let missing: Vec<(str, str)> = []
+    for source in sources {
+        if !source.enabled { continue }
+        for path in source.paths {
+            let is_missing = match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) {
+                .Ok(_) => false,
+                .Err(e) => e.kind is .NotFound | .NotDir,
+            }
+            if is_missing { missing.push((source.name.clone(), path.clone())) }
+        }
+    }
+    missing
+}
+
+/// Reads the enabled sources, or just the one called `only`, and stores their events since `from`.
+/// When one of them fails, nothing is stored.
+pub fn run_ingest(c: Config, only: Option<str>, from: worklog.core.Day) -> Vec<SourceCount>
+needs { worklog.core.Sources, worklog.core.Progress, sql.Db, std.sys.Fs } fails { Fault } {
+    let sources = chosen_sources(only)?
+    if sources.any({ s => s.name == GIT_SOURCE }) { c.check_git() catch { e => fail .Config(e) } }
+    let matcher = matcher_for(c)?
+    let options = worklog.core.Sources.ScanOptions { from, zone: zone_for(c)?, matcher }
+    // Scans can be slow, so they all end before the transaction locks the database.
+    let found: Vec<Vec<worklog.core.RawEvent>> = []
+    for source in sources {
+        found.push(worklog.core.Sources.scan(source.name, options) catch { e => fail .Source(e) })
+    }
+    save_events(sources, found, options.matcher) catch { e => fail .Store(worklog.store.Error.of(e)) }
+    [SourceCount { name: sources[i].name.clone(), scanned: found[i].len() } for i in 0..sources.len()]
+}
+
+/// The enabled sources, or the one called `only`.
+priv fn chosen_sources(only: Option<str>) -> Vec<worklog.core.Sources.Info>
+needs { worklog.core.Sources } fails { Fault } {
+    let all = worklog.core.Sources.list()
+    let .Some(name) = only else { return [s.clone() for s in all if s.enabled] }
+    for source in all {
+        if source.name != name { continue }
+        if !source.enabled { fail .Usage { message: "source $name is not in the config" } }
+        return [source.clone()]
+    }
+    fail .Usage { message: "unknown source: $name" }
+}
+
+/// Stores the events that were found in each of the sources, or none when one can't be stored.
+priv fn save_events(
+    sources: Vec<worklog.core.Sources.Info>,
+    found: Vec<Vec<worklog.core.RawEvent>>,
+    m: worklog.core.TicketMatcher,
+) needs { worklog.core.Progress, sql.Db } fails { sql.Error } {
+    let total: u64 = 0
+    for events in found { total += events.len() }
+    defer worklog.core.Progress.finish(SAVING)
+    worklog.core.Progress.step(SAVING, 0, total)
+    sql.tx_write { mut tx =>
+        let done: u64 = 0
+        for i in 0..sources.len() {
+            for event in found[i] {
+                worklog.store.save_event(tx, sources[i].name, event, sources[i].on_conflict, m)?
+                done += 1
+                worklog.core.Progress.step(SAVING, done, total)
+            }
+        }
+    }?
+}
+
+/// Applies the automatic rules and returns how many rows it wrote. `NewOnly` leaves decided events alone.
+/// `All` starts again, without the rows of earlier runs. Decisions by hand always stay.
+pub fn run_attribute(c: Config, scope: worklog.core.Scope) -> u64
+needs { worklog.core.Sources, worklog.core.Progress, sql.Db, std.sys.Clock, std.sys.Fs } fails { Fault } {
+    let matcher = matcher_for(c)?
+    let zone = zone_for(c)?
+    // Also those that aren't configured: their stored events keep their rules.
+    let rules: Map<str, worklog.core.Rules> = Map.new()
+    for source in worklog.core.Sources.list() { rules.insert(source.name.clone(), source.rules) }
+    let at = std.sys.Clock.wall()
+    attribute(scope, rules, matcher, zone, at) catch { e => fail .Store(worklog.store.Error.of(e)) }
+}
+
+priv fn attribute(
+    scope: worklog.core.Scope,
+    rules: Map<str, worklog.core.Rules>,
+    m: worklog.core.TicketMatcher,
+    z: worklog.core.Zone,
+    at: std.time.Timestamp,
+) -> u64 needs { worklog.core.Progress, sql.Db } fails { sql.Error } {
+    defer worklog.core.Progress.finish(SAVING)
+    sql.tx_write { mut tx =>
+        if scope == .All { worklog.store.delete_auto(tx)? }
+        let events: Vec<worklog.core.Event> = []
+        let direct = direct_rows_in(tx, scope, rules, m, mut events)?
+        worklog.core.Progress.step(SAVING, 0, 0)
+        for row in direct { worklog.store.save_auto(tx, row, at)? }
+        // The second rule builds on what the first ones decided, so it needs the rows just written.
+        let by_day = worklog.core.repo_day_rows(events, current_in(tx)?, rules, z)
+        for row in by_day { worklog.store.save_auto(tx, row, at)? }
+        direct.len() + by_day.len()
+    }?
+}
+
+/// The rows of the rules that look at one event. Puts the events in `events`.
+priv fn direct_rows_in(
+    tx: sql.Tx,
+    scope: worklog.core.Scope,
+    rules: Map<str, worklog.core.Rules>,
+    m: worklog.core.TicketMatcher,
+    mut events: Vec<worklog.core.Event>,
+) -> Vec<worklog.core.AutoRow> needs { worklog.core.Progress, sql.Db } fails { sql.Error } {
+    defer worklog.core.Progress.finish(RULES)
+    worklog.core.Progress.step(RULES, 0, 0)
+    events = events_in(tx)?
+    worklog.core.direct_rows(events, current_in(tx)?, scope, rules, m)
+}
+
+/// Works out the intervals of all events anew and returns how many there are.
+pub fn run_compute(c: Config) -> u64
+needs { worklog.core.Progress, sql.Db, std.sys.Fs } fails { Fault } {
+    let zone = zone_for(c)?
+    compute(c, zone) catch { e => fail .Store(worklog.store.Error.of(e)) }
+}
+
+priv fn compute(c: Config, z: worklog.core.Zone) -> u64
+needs { worklog.core.Progress, sql.Db } fails { sql.Error } {
+    defer worklog.core.Progress.finish(SAVING)
+    sql.tx_write { mut tx =>
+        let rows = intervals_of(judged_in(tx)?, c, z)
+        worklog.core.Progress.step(SAVING, 0, 0)
+        worklog.store.replace_intervals(tx, rows)?
+        rows.len()
+    }?
+}
+
+priv fn judged_in(tx: sql.Tx) -> Vec<worklog.core.Judged>
+needs { worklog.core.Progress, sql.Db } fails { sql.Error } {
+    defer worklog.core.Progress.finish(EVENTS)
+    worklog.core.Progress.step(EVENTS, 0, 0)
+    worklog.core.judge(events_in(tx)?, current_in(tx)?)
+}
+
+priv fn intervals_of(move judged: Vec<worklog.core.Judged>, c: Config, z: worklog.core.Zone)
+    -> Vec<worklog.core.Interval> needs { worklog.core.Progress } {
+    defer worklog.core.Progress.finish(BLOCKS)
+    worklog.core.Progress.step(BLOCKS, 0, 0)
+    worklog.core.intervals(worklog.core.blocks(move judged, c.gap, c.pad), z)
+}
+
+/// Reads all enabled sources and applies the rules to new events. Returns what both steps return.
+pub fn run_update(c: Config, from: worklog.core.Day) -> (Vec<SourceCount>, u64)
+needs { worklog.core.Sources, worklog.core.Progress, sql.Db, std.sys.Clock, std.sys.Fs } fails { Fault } {
+    let scanned = run_ingest(c, .None, from)?
+    let attributed = run_attribute(c, .NewOnly)?
+    (scanned, attributed)
+}
+
+// A plain query doesn't belong to the open transaction: it waits for it to end, until it fails with `Busy`,
+// or reads the rows from before. `InTx` makes it part of the transaction.
+
+priv fn events_in(tx: sql.Tx) -> Vec<worklog.core.Event> needs { sql.Db } fails { sql.Error } {
+    provide { sql.InTx(tx.id()) } { worklog.store.all_events()? }
+}
+
+priv fn current_in(tx: sql.Tx) -> Map<i64, worklog.core.Attribution> needs { sql.Db } fails { sql.Error } {
+    provide { sql.InTx(tx.id()) } { worklog.store.current_attributions()? }
+}
+
+priv fn matcher_for(c: Config) -> worklog.core.TicketMatcher fails { Fault } {
+    c.matcher() catch { e => fail .Config(e) }
+}
+
+priv fn zone_for(c: Config) -> worklog.core.Zone needs { std.sys.Fs } fails { Fault } {
+    c.zone() catch { e => fail .Config(e) }
+}
