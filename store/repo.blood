@@ -92,8 +92,53 @@ priv fn read_ts(text: str) -> std.time.Timestamp fails { sql.Error } {
     worklog.core.parse_ts(text) catch { std.Malformed { .. } => fail .Decode }
 }
 
+/// Stores what `source` reported, in that order. An event can be in `events` more than once: every worktree of
+/// a repository reports the same commits. Calls `on_done` with how many of `events` are done.
+pub fn save_events(
+    tx: sql.Tx,
+    source: str,
+    events: Vec<worklog.core.RawEvent>,
+    how: worklog.core.OnConflict,
+    m: worklog.core.TicketMatcher,
+    on_done: |u64| -> (),
+) needs { sql.Db } fails { sql.Error } {
+    // `RefreshDetail` never changes the repo, and saves every report.
+    let repos = if how is .RefreshDetail { Map.new() } else { final_repos(events, how, m) }
+    for i in 0..events.len() {
+        if how is .RefreshDetail {
+            save_event(tx, source, events[i], how, m)?
+        } else if repos.remove(events[i].external_id) is .Some(repo) {
+            // Only the first report is left to save, with the repo that the others lead to.
+            save_event(tx, source, worklog.core.RawEvent { repo, ..events[i].clone() }, how, m)?
+        }
+        on_done(i + 1)
+    }
+}
+
+/// The repo that each event ends up with, by its id: the first one, or with `UpgradeRepo` the first that has a
+/// ticket.
+priv fn final_repos(
+    events: Vec<worklog.core.RawEvent>,
+    how: worklog.core.OnConflict,
+    m: worklog.core.TicketMatcher,
+) -> Map<str, Option<str>> {
+    let repos: Map<str, Option<str>> = Map.new()
+    for e in events {
+        let is_better = match repos.get_view(e.external_id) {
+            .None => true,
+            .Some(first) => how is .UpgradeRepo && !has_ticket(first, m) && has_ticket(e.repo, m),
+        }
+        if is_better { repos.insert(e.external_id.clone(), e.repo.clone()) }
+    }
+    repos
+}
+
+priv fn has_ticket(repo: Option<str>, m: worklog.core.TicketMatcher) -> bool {
+    repo is .Some(name) && m.find_first(name).is_some()
+}
+
 /// Stores what `source` reported. The event keeps its id and key when it is already there.
-pub fn save_event(
+priv fn save_event(
     tx: sql.Tx,
     source: str,
     e: worklog.core.RawEvent,
@@ -121,9 +166,16 @@ priv fn upgrade_repo(
     m: worklog.core.TicketMatcher,
 ) needs { sql.Db } fails { sql.Error } {
     if m.find_first(repo).is_none() { return }
-    let stored = tx.scalar_opt<str>(sql"SELECT repo FROM events WHERE natural_key = $key")? ?? ""
-    if m.find_first(stored).is_some() { return }
-    let _ = tx.exec(sql"UPDATE events SET repo = $repo WHERE natural_key = $key")?
+    let .Some(stored) = tx.query_opt<StoredRepo>(sql"SELECT id, repo FROM events WHERE natural_key = $key")? else { return }
+    if has_ticket(stored.repo, m) { return }
+    // By id: with another column in the condition, Blood's SQLite reads the whole table for an UPDATE.
+    let _ = tx.exec(sql"UPDATE events SET repo = $repo WHERE id = ${stored.id}")?
+}
+
+@derive(sql.Row)
+priv struct StoredRepo {
+    id: i64
+    repo: Option<str>
 }
 
 @derive(sql.Row)

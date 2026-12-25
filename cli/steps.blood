@@ -126,11 +126,10 @@ priv fn save_events(
     sql.tx_write { mut tx =>
         let done: u64 = 0
         for i in 0..sources.len() {
-            for event in found[i] {
-                worklog.store.save_event(tx, sources[i].name, event, sources[i].on_conflict, m)?
-                done += 1
-                worklog.core.Progress.step(SAVING, done, total)
-            }
+            worklog.store.save_events(tx, sources[i].name, found[i], sources[i].on_conflict, m) { n =>
+                worklog.core.Progress.step(SAVING, done + n, total)
+            }?
+            done += found[i].len()
         }
     }?
 }

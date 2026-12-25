@@ -97,6 +97,75 @@ test "UpgradeRepo fills in a missing repo, and never removes one" {
     }
 }
 
+/// The events of `source` in the order of their ids.
+priv fn rows_of(source: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    sql.column<str>(sql"""
+        SELECT substr(natural_key, length(source) + 2) || ' ' || quote(repo) || ' ' || detail
+        FROM events WHERE source = $source ORDER BY id
+        """)?
+}
+
+test "events saved together are stored as when saved one by one" {
+    let repos: Vec<Option<str>> = [.None, .Some("alpha"), .Some("my-app"), .Some("proj_7"), .Some("PROJ-9")]
+    let m = matcher()?
+    for how in [worklog.core.OnConflict.Keep, .UpgradeRepo, .RefreshDetail] {
+        for is_stored in [false, true] {
+            provide { sql.sqlite.Memory } {
+                migrate()?
+                // Each event is reported three times: a commit for every order of repos.
+                let events: Vec<worklog.core.RawEvent> = []
+                for round in 0..3 {
+                    for n in 0..125 {
+                        let repo = [n % 5, n / 5 % 5, n / 25][round]
+                        events.push(worklog.core.RawEvent {
+                            repo: repos[repo].clone(), detail: "x$round", ..commit("c$n", "")?
+                        })
+                    }
+                }
+                // What is stored already is the first report, so the others meet it in the database.
+                let first: u64 = if is_stored { 125 } else { 0 }
+                for i in 0..first {
+                    save("one", events[i], how)?
+                    save("all", events[i], how)?
+                }
+                let rest = events.slice(first, events.len())
+                for e in rest { save("one", e, how)? }
+                let heard: Vec<u64> = []
+                sql.tx_write { mut tx => save_events(tx, "all", rest, how, m) { done => heard.push(done) }? }?
+                assert heard == [n + 1 for n in 0..rest.len()]
+                let expected = rows_of("one")?
+                assert expected.len() == 125
+                assert rows_of("all")? == expected
+            }
+        }
+    }
+}
+
+test "a repo with a ticket replaces one without, new or stored" {
+    let m = matcher()?
+    let cases: Vec<(Vec<str>, str)> = [
+        (["alpha", "proj_7"], "proj_7"),
+        (["proj_7", "PROJ-9"], "proj_7"),
+        (["proj_7", "alpha"], "proj_7"),
+        (["alpha", "my-app"], "alpha"),
+        (["alpha", "my-app", "PROJ-9", "proj_7"], "PROJ-9"),
+    ]
+    for (reported, expected) in cases {
+        let events = [commit("abc", repo)? for repo in reported]
+        // How many of the reports are in the database before the others come.
+        for stored in 0..reported.len() {
+            provide { sql.sqlite.Memory } {
+                migrate()?
+                sql.tx_write { mut tx =>
+                    save_events(tx, "git", events.slice(0, stored), .UpgradeRepo, m) { _ => {} }?
+                    save_events(tx, "git", events.slice(stored, events.len()), .UpgradeRepo, m) { _ => {} }?
+                }?
+                assert [e.repo.clone() ?? "" for e in all_events()?] == [expected.clone()]
+            }
+        }
+    }
+}
+
 test "RefreshDetail updates context and detail, and nothing else" {
     provide { sql.sqlite.Memory } {
         migrate()?

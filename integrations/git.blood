@@ -13,18 +13,85 @@ pub struct GitConfig {
 
 priv const GIT: str = "git"
 
+/// How many times git runs at once.
+priv const AT_ONCE: u64 = 4
+
 /// The author's commits on every branch of every repository, repository by repository in path order.
 pub fn scan_git(g: GitConfig, options: worklog.core.Sources.ScanOptions) -> Vec<worklog.core.RawEvent>
-needs { std.sys.Fs, std.sys.Process, worklog.core.Progress } fails { worklog.core.Sources.Error } {
+needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, worklog.core.Progress } fails { worklog.core.Sources.Error } {
     defer worklog.core.Progress.finish(GIT)
     let since = options.zone.since_text(options.from)
     let repos = discover_repos(g.roots, g.max_depth)
+    worklog.core.Progress.step(GIT, 0, repos.len())
+    let views = std.tasks.all_n(repos.len(), AT_ONCE) { i => try view_of(repos[i]) }?
+    // Of each view the positions of its folders. Git reads only the first.
+    let groups: Map<View, Vec<u64>> = Map.new()
+    for i in 0..repos.len() { groups.push_entry(views[i].clone(), i) }
+    let alike = groups.values_view()
+    let done = std.sync.Mutex.new(0u64)
+    let logs = std.tasks.all_n(alike.len(), AT_ONCE) { n =>
+        let commits = try commits_in(repos[alike[n][0]], g.author, since)
+        if commits.is_ok() { report(done, alike[n].len(), repos.len()) }
+        commits
+    }
+    let _ = std.sync.Mutex.into_inner(move done)
+    let log_of: Vec<u64> = [0 for _ in repos]
+    for n in 0..alike.len() {
+        for i in alike[n] { log_of[i] = n }
+    }
+    let read = logs?
     let found: Vec<worklog.core.RawEvent> = []
     for i in 0..repos.len() {
-        found.append_move(commits_in(repos[i], g.author, since)?)
-        worklog.core.Progress.step(GIT, i + 1, repos.len())
+        let repo = (try std.path.file_name(repos[i])).ok()
+        for commit in read[log_of[i]] { found.push(worklog.core.RawEvent { repo: repo.clone(), ..commit.clone() }) }
     }
     found
+}
+
+/// Reports that `more` folders are done.
+priv fn report(done: std.sync.Mutex<u64>, more: u64, total: u64) needs { worklog.core.Progress } {
+    // Under the lock, so that what is reported only goes up.
+    done.with { mut count =>
+        count += more
+        worklog.core.Progress.step(GIT, count, total)
+    }
+}
+
+/// What decides which commits `git log --all` prints in a folder, and in which order. Most worktrees of a
+/// repository have the same view of it.
+@derive(Eq, Hash)
+priv struct View {
+    /// The common repository and a HEAD that is on no branch, or the folder itself when it shares nothing.
+    refs: str
+    /// All settings: a worktree can have its own, and a bad value anywhere can stop `git log`.
+    settings: str
+    /// Other names for authors.
+    mailmap: Option<Vec<u8>>
+}
+
+priv fn view_of(repo: str) -> View needs { std.sys.Fs, std.sys.Process } fails { worklog.core.Sources.Error } {
+    let own = View { refs: repo.clone(), settings: "", mailmap: .None }
+    // Without worktrees there is nothing to share, and starting git takes longer than looking.
+    if (try std.sys.Fs.list(std.path.join(repo, ".git"))) is .Ok(entries) {
+        if !entries.any({ e => e.name == "worktrees" }) { return own }
+    }
+    let refs = run_git(repo, [
+        "rev-parse", "--path-format=absolute", "--git-common-dir", "--is-bare-repository",
+        // The refs that a worktree doesn't share. HEAD comes last: its commit, and its branch or `HEAD`.
+        "--glob=refs/bisect", "--glob=refs/worktree", "--glob=refs/rewritten", "HEAD", "--symbolic-full-name", "HEAD",
+    ])?
+    let lines = lines_of(refs.stdout)
+    // Also when git fails, is too old for these options, or finds refs of the worktree's own.
+    if !(refs.status is .Code(0)) || lines.len() != 4 { return own }
+    // `--all` covers the branches, and the HEADs of all worktrees, but the folder's own HEAD comes first.
+    if lines[3].starts_with("refs/") { lines.truncate(2) } else if lines[3] != "HEAD" { return own }
+    let settings = run_git(repo, ["config", "--list"])?.stdout.clone()
+    // Such a setting can point into the folder.
+    if settings.contains("mailmap.") { return own }
+    let mailmap = std.path.join(repo, ".mailmap")
+    // Git ignores one that is a link.
+    if (try std.sys.Fs.stat(mailmap)) is .Ok(found) && found.kind is .Symlink { return own }
+    View { refs: std.text.join(lines, "\n"), settings, mailmap: (try std.sys.Fs.read(mailmap)).ok() }
 }
 
 /// The repositories at most `max_depth` levels below `roots`, sorted by path. Folders whose name starts with
@@ -58,21 +125,27 @@ priv fn add_repos(folder: str, depth: u64, mut found: Vec<str>) needs { std.sys.
 /// The commits of `author` in one repository since `since`. None when git fails there.
 priv fn commits_in(repo: str, author: str, since: str) -> Vec<worklog.core.RawEvent>
 needs { std.sys.Process } fails { worklog.core.Sources.Error } {
-    let cmd = std.sys.command("git")
-    cmd.args = ["log", "--all", "--author=$author", "--since=$since", "--format=%H%x1f%aI%x1f%s"]
-    cmd.cwd = repo.clone()
-    let output = try { std.sys.Process.run_status(cmd)? } catch {
-        std.sys.IoError { kind, .. } => fail worklog.core.Sources.Error {
-            source: GIT.clone(),
-            message: "can't run git: ${kind.message()}; is it installed?",
-        },
-    }
+    let format = "--format=%H%x1f%aI%x1f%s"
+    let output = run_git(repo, ["log", "--all", "--author=$author", "--since=$since", format])?
     if !(output.status is .Code(0)) { return [] }
     let commits: Vec<worklog.core.RawEvent> = []
     for line in lines_of(output.stdout) {
         if commit_of(line, repo) is .Some(commit) { commits.push(commit.clone()) }
     }
     commits
+}
+
+priv fn run_git(repo: str, args: Vec<str>) -> std.sys.Output
+needs { std.sys.Process } fails { worklog.core.Sources.Error } {
+    let cmd = std.sys.command("git")
+    cmd.args = args.clone()
+    cmd.cwd = repo.clone()
+    std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => fail worklog.core.Sources.Error {
+            source: GIT.clone(),
+            message: "can't run git: ${kind.message()}; is it installed?",
+        },
+    }
 }
 
 /// Reads a line of `git log`: an id, a time and a subject, which is missing when the commit has none.

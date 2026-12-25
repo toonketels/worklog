@@ -168,7 +168,7 @@ test "every option and argument of the parser is on a page" {
 
 test "the listed sources are the ones there are" {
     provide {
-        worklog.core.Progress.Null, std.sys.MemFs, std.sys.SystemProcess,
+        worklog.core.Progress.Null, std.sys.MemFs, std.sys.SystemProcess, std.tasks.Tasks.Deterministic,
         worklog.core.Sources.BuiltIn(.None, .None, .None),
     } {
         for source in worklog.core.Sources.list() { assert page("ingest").contains(source.name) }

@@ -692,7 +692,7 @@ test "slow work shows a status line, which is gone at the end" {
     } {
         let r = update_in_terminal("update --no-color")?
         assert (r.code, r.out) == (0, "git: 0 events scanned\n0 auto attributions written\n")
-        assert r.err.starts_with("\r⠋ updating   git ·   saving ·   rules ·")
+        assert r.err.starts_with("\r⠋ updating   git 0/1 ⠋   saving ·   rules ·")
         assert r.err.ends_with(CLEAR)
     }
 }
@@ -879,7 +879,7 @@ test "the status line starts with the steps of the command" {
     let git = worklog.integrations.GitConfig { roots: ["/code"], author: "Ada", max_depth: 1 }
     let zsh = worklog.integrations.ZshConfig { history: "/history" }
     provide {
-        std.sys.MemFs, std.sys.Process.Test, worklog.core.Progress.Null,
+        std.sys.MemFs, std.sys.Process.Test, worklog.core.Progress.Null, std.tasks.Tasks.Deterministic,
         worklog.core.Sources.BuiltIn(.Some(git), .None, .Some(zsh)),
     } {
         let start = day("2026-05-01")?

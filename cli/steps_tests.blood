@@ -119,9 +119,7 @@ priv fn prepare() needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { worklo
 priv fn store(source: str, events: Vec<worklog.core.RawEvent>)
 needs { sql.Db } fails { sql.Error, worklog.core.TicketMatcher.Error } {
     let m = worklog.core.TicketMatcher.new(["PROJ", "OPS"])?
-    sql.tx_write { mut tx =>
-        for e in events { worklog.store.save_event(tx, source, e, .Keep, m)? }
-    }?
+    sql.tx_write { mut tx => worklog.store.save_events(tx, source, events, .Keep, m) { _ => {} }? }?
 }
 
 priv fn id_of(key: str) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -283,7 +281,7 @@ test "a commit in two checkouts keeps the repo with a ticket" {
 
 test "a command run twice in one second is two events" {
     let zsh = worklog.integrations.ZshConfig { history: "/history" }
-    provide { std.sys.MemFs, std.sys.Process.Test, sql.sqlite.Memory, worklog.core.Progress.Null, worklog.core.Sources.BuiltIn(.None, .None, .Some(zsh)) } {
+    provide { std.sys.MemFs, std.sys.Process.Test, sql.sqlite.Memory, worklog.core.Progress.Null, std.tasks.Tasks.Deterministic, worklog.core.Sources.BuiltIn(.None, .None, .Some(zsh)) } {
         prepare()?
         std.sys.write_text("/history", ": 1780000000:0;x\n: 1780000000:0;x\n")?
         for _ in 0..2 {
@@ -296,7 +294,7 @@ test "a command run twice in one second is two events" {
 test "missing paths of enabled sources are named, and don't stop the others" {
     let zsh = worklog.integrations.ZshConfig { history: "/history" }
     let git = worklog.integrations.GitConfig { roots: ["/none", "/code", "/history/x"], author: "Ada", max_depth: 3 }
-    provide { std.sys.MemFs, std.sys.Process.Test, sql.sqlite.Memory, worklog.core.Progress.Null, worklog.core.Sources.BuiltIn(.Some(git), .None, .Some(zsh)) } {
+    provide { std.sys.MemFs, std.sys.Process.Test, sql.sqlite.Memory, worklog.core.Progress.Null, std.tasks.Tasks.Deterministic, worklog.core.Sources.BuiltIn(.Some(git), .None, .Some(zsh)) } {
         prepare()?
         std.sys.Fs.make_dir_all("/code")?
         std.sys.write_text("/history", ": 1780000000:0;x\n")?
@@ -629,7 +627,7 @@ test "the steps work on a database file" {
         let t = std.r#test.TempDir.with_prefix("steps")?
         defer std.r#test.TempDir.close_quiet(move t)
         // With readers, a read outside the transaction would miss what the transaction wrote.
-        provide { sql.sqlite.Open(t.join("worklog.db")?, readers: 1), worklog.core.Progress.Null, worklog.core.Sources.BuiltIn(.None, .None, .None), std.sys.SystemProcess } {
+        provide { sql.sqlite.Open(t.join("worklog.db")?, readers: 1), worklog.core.Progress.Null, std.tasks.Tasks.Deterministic, worklog.core.Sources.BuiltIn(.None, .None, .None), std.sys.SystemProcess } {
             worklog.store.migrate()?
             store("git", events.lookup("git") ?? [])?
             assert run_attribute(settings()?, .All)? == 2

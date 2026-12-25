@@ -2,7 +2,7 @@ namespace worklog.integrations
 
 /// The sources worklog comes with. One whose settings are `.None` is listed, but can't be scanned.
 pub layer worklog.core.Sources.BuiltIn(git: Option<GitConfig>, claude: Option<ClaudeConfig>, zsh: Option<ZshConfig>): worklog.core.Sources
-needs { std.sys.Fs, std.sys.Process, worklog.core.Progress } {
+needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, worklog.core.Progress } {
     fn list() -> Vec<worklog.core.Sources.Info> {
         [
             worklog.core.Sources.Info {

@@ -64,7 +64,7 @@ test "from git, prompts and shell history to hours per ticket" {
                 [sources.zsh]
                 history = "${t.join("history")?}"
                 """)?
-            provide { worklog.core.Sources.BuiltIn(c.git.clone(), c.claude.clone(), c.zsh.clone()) } {
+            provide { std.tasks.Tasks.Deterministic, worklog.core.Sources.BuiltIn(c.git.clone(), c.claude.clone(), c.zsh.clone()) } {
                 worklog.store.migrate()?
                 assert missing_paths(worklog.core.Sources.list()) == []
                 let (scanned, attributed) = run_update(c, day("2026-05-01")?)?
