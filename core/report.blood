@@ -1,0 +1,361 @@
+namespace worklog.core
+
+/// What the lines of a report are about.
+@derive(Copy, Eq, Show)
+pub enum View {
+    /// Each day's tickets.
+    PerDay
+    /// Each day as one line.
+    ByDay
+    /// Each ticket, all days together.
+    Totals
+}
+
+@derive(Copy, Eq, Show)
+pub enum Format {
+    Text
+    Csv
+}
+
+@derive(Eq, Show)
+pub struct ReportOptions {
+    /// `story` folds sub-tasks into their parents. Any other value is the key of a label, and tickets
+    /// with the same value for it become one row.
+    pub group_by: Option<str> = .None
+    pub format: Format = .Text
+    pub view: View = .PerDay
+    /// Labels, as `key` or `key=value`, that a ticket must have. All must match.
+    pub filters: Vec<str> = []
+    /// Labels, written the same way, of which a ticket must have none.
+    pub excludes: Vec<str> = []
+    /// The tracker's names for the types of ticket that can fold into a parent.
+    pub subtask_types: Vec<str> = ["Sub-task"]
+}
+
+priv const SPACE: std.text.Char = 0x20
+
+/// What a row of a report stands for.
+@derive(Eq, Hash, Show)
+priv enum RowKey {
+    Ticket(str)
+    LabelValue(str)
+    /// The tickets without the label with this key.
+    NoLabel(str)
+    NonFeature
+    Unresolved
+}
+
+@derive(Eq, Show)
+priv struct Row {
+    key: RowKey
+    seconds: i64
+}
+
+/// The rows of one day, in the order to print them.
+@derive(Eq, Show)
+priv struct DayRows {
+    day: Day
+    rows: Vec<Row>
+}
+
+/// Seconds as hours with one decimal, rounded half up. `seconds` is not negative.
+pub fn hours(seconds: i64) -> str {
+    let tenths = (seconds + 180) / 360
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// The report on `rows`, which the caller has limited to the days it is about. `labels` holds each
+/// ticket's labels.
+pub fn render_report(
+    rows: Vec<Interval>,
+    tickets: Map<str, Ticket>,
+    labels: Map<str, Map<str, str>>,
+    options: ReportOptions,
+) -> Vec<Line> {
+    let by_day: Map<Day, Map<RowKey, i64>> = Map.new()
+    let overall: Map<RowKey, i64> = Map.new()
+    for row in rows {
+        if !is_wanted(row.verdict, labels, options) { continue }
+        let key = row_key(row.verdict, tickets, labels, options)
+        match options.view {
+            .Totals => add(mut overall, move key, row.seconds),
+            .PerDay | .ByDay => {
+                let at = by_day.ensure(row.day, Map.new())
+                by_day.with_value_mut(at) { mut sums => add(mut sums, key.clone(), row.seconds) }
+            },
+        }
+    }
+    let days = [DayRows { day: entry.0, rows: sorted_rows(entry.1) } for entry in by_day.entries()]
+    days.sort_by { a, b => a.day.cmp(b.day) }
+    match (options.view, options.format) {
+        (.PerDay, .Text) => per_day_text(days, tickets),
+        (.PerDay, .Csv) => per_day_csv(days),
+        (.ByDay, .Text) => by_day_text(days),
+        (.ByDay, .Csv) => by_day_csv(days),
+        (.Totals, .Text) => totals_text(sorted_rows(overall), tickets),
+        (.Totals, .Csv) => totals_csv(sorted_rows(overall)),
+    }
+}
+
+priv fn add(mut sums: Map<RowKey, i64>, move key: RowKey, seconds: i64) {
+    let sum = sums.lookup(key) ?? 0
+    sums.insert(key, sum + seconds)
+}
+
+/// Whether the filters and excludes let the time through. Time without a ticket has no labels.
+priv fn is_wanted(verdict: Verdict, labels: Map<str, Map<str, str>>, options: ReportOptions) -> bool {
+    let own: Map<str, str> = match verdict {
+        .Resolved { work: .Ticket(ticket), .. } => labels.lookup(ticket) ?? Map.new(),
+        _ => Map.new(),
+    }
+    options.filters.all { item => has_label(own, item) } && !options.excludes.any { item => has_label(own, item) }
+}
+
+/// Whether `item`, written `key` or `key=value`, is among the labels.
+priv fn has_label(own: Map<str, str>, item: str) -> bool {
+    let split = item.split_once("=") catch { NotFound => return own.contains(item) }
+    own.lookup(split.before) == .Some(split.after)
+}
+
+priv fn row_key(
+    verdict: Verdict,
+    tickets: Map<str, Ticket>,
+    labels: Map<str, Map<str, str>>,
+    options: ReportOptions,
+) -> RowKey {
+    let ticket = match verdict {
+        .Unresolved => return .Unresolved,
+        .Resolved { work: .Other, .. } => return .NonFeature,
+        .Resolved { work: .Ticket(ticket), .. } => ticket.clone(),
+    }
+    let .Some(group) = options.group_by else { return .Ticket(ticket) }
+    if group == "story" { return .Ticket(story_of(ticket, tickets, options.subtask_types)) }
+    if labels.get_view(ticket) is .Some(own) {
+        if own.lookup(group) is .Some(value) { return .LabelValue(value.clone()) }
+    }
+    .NoLabel(group.clone())
+}
+
+/// The parent of a sub-task, or the ticket itself. A parent that isn't synced would show up as a bare
+/// key, so its sub-tasks stay as they are.
+priv fn story_of(ticket: str, tickets: Map<str, Ticket>, subtask_types: Vec<str>) -> str {
+    let .Some(known) = tickets.get_view(ticket) else { return ticket.clone() }
+    let .Some(kind) = known.kind else { return ticket.clone() }
+    let .Some(parent) = known.parent_key else { return ticket.clone() }
+    let folds = known.summary.is_some() && subtask_types.contains(kind) && summary_of(parent, tickets).is_some()
+    if folds { parent.clone() } else { ticket.clone() }
+}
+
+priv fn summary_of(ticket: str, tickets: Map<str, Ticket>) -> Option<str> {
+    let .Some(known) = tickets.get_view(ticket) else { return .None }
+    known.summary.clone()
+}
+
+/// Most time first, then by name. Time without a ticket comes last.
+priv fn sorted_rows(sums: Map<RowKey, i64>) -> Vec<Row> {
+    let rows = [Row { key: entry.0.clone(), seconds: entry.1 } for entry in sums.entries()]
+    rows.sort_by { a, b =>
+        let (a_group, a_last, a_name) = sort_key(a.key)
+        let (b_group, b_last, b_name) = sort_key(b.key)
+        a_group.cmp(b_group)
+            .then(b.seconds.cmp(a.seconds))
+            .then(a_last.cmp(b_last))
+            .then_with() { a_name.cmp(b_name) }
+    }
+    rows
+}
+
+/// The row's group, its place among rows with as much time, and its name.
+priv fn sort_key(key: RowKey) -> (u8, u8, str) {
+    match key {
+        .Ticket(name) | .LabelValue(name) => (0, 0, name.clone()),
+        .NoLabel(_) => (0, 1, ""),
+        .NonFeature => (1, 0, ""),
+        .Unresolved => (2, 0, ""),
+    }
+}
+
+priv fn sum(rows: Vec<Row>) -> i64 {
+    rows.fold(0) { total, row => total + row.seconds }
+}
+
+priv fn per_day_text(days: Vec<DayRows>, tickets: Map<str, Ticket>) -> Vec<Line> {
+    if days.is_empty() { return [Line { spans: [] }] }
+    let width = "total".len()
+    for d in days { width = std.num.max(width, label_width(d.rows, tickets)) }
+    let lines: Vec<Line> = []
+    for d in days {
+        let day = d.day.to_str()
+        for row in d.rows {
+            let cells = cells(label(row.key, tickets), width, row.seconds)
+            lines.push(Line { spans: [span("$day  ", .Muted), span(cells, role(row.key))] })
+        }
+        lines.push(Line { spans: [span("$day  ", .Muted), span(cells("total", width, sum(d.rows)), .Heading)] })
+    }
+    lines
+}
+
+priv fn totals_text(rows: Vec<Row>, tickets: Map<str, Ticket>) -> Vec<Line> {
+    let width = std.num.max("total".len(), label_width(rows, tickets))
+    let total = sum(rows)
+    let lines: Vec<Line> = []
+    for row in rows {
+        let text = cells(label(row.key, tickets), width, row.seconds)
+        push_percent(mut text, row.seconds, total)
+        lines.push(Line { spans: [span(text, role(row.key))] })
+    }
+    let text = cells("total", width, total)
+    push_percent(mut text, total, total)
+    lines.push(Line { spans: [span(text, .Heading)] })
+    lines
+}
+
+priv fn by_day_text(days: Vec<DayRows>) -> Vec<Line> {
+    if days.is_empty() { return [Line { spans: [] }] }
+    let lines: Vec<Line> = []
+    for d in days {
+        let sums = DaySums.of(d.rows)
+        lines.push(Line {
+            spans: [
+                span(d.day.to_str(), .Heading),
+                span("  feature ", .Muted),
+                span(hours(sums.feature), .Value),
+                span("  non-feature ${hours(sums.non_feature)}  unresolved ${hours(sums.unresolved)}", .Muted),
+                span("  total ${hours(sum(d.rows))}", .Heading),
+            ],
+        })
+    }
+    lines
+}
+
+priv fn per_day_csv(days: Vec<DayRows>) -> Vec<Line> {
+    let lines = [csv_line("day,ticket,status,hours")]
+    for d in days {
+        let day = d.day.to_str()
+        for row in d.rows { lines.push(csv_line("$day,${csv_key(row.key)},${hours(row.seconds)}")) }
+        lines.push(csv_line("$day,,total,${hours(sum(d.rows))}"))
+    }
+    lines
+}
+
+priv fn totals_csv(rows: Vec<Row>) -> Vec<Line> {
+    let total = sum(rows)
+    let lines = [csv_line("ticket,status,hours,percent")]
+    for row in rows {
+        lines.push(csv_line("${csv_key(row.key)},${hours(row.seconds)},${percent(row.seconds, total)}"))
+    }
+    lines.push(csv_line(",total,${hours(total)},${percent(total, total)}"))
+    lines
+}
+
+priv fn by_day_csv(days: Vec<DayRows>) -> Vec<Line> {
+    let lines = [csv_line("day,feature_hours,non_feature_hours,unresolved_hours,total_hours")]
+    for d in days {
+        let sums = DaySums.of(d.rows)
+        let ours = "${hours(sums.feature)},${hours(sums.non_feature)},${hours(sums.unresolved)}"
+        lines.push(csv_line("${d.day.to_str()},$ours,${hours(sum(d.rows))}"))
+    }
+    lines
+}
+
+/// A day's time by whether it has a ticket, however the tickets are grouped.
+@derive(Copy)
+priv struct DaySums {
+    feature: i64
+    non_feature: i64
+    unresolved: i64
+}
+
+priv fn DaySums.of(rows: Vec<Row>) -> DaySums {
+    let sums = DaySums { feature: 0, non_feature: 0, unresolved: 0 }
+    for row in rows {
+        match row.key {
+            .Ticket(_) | .LabelValue(_) | .NoLabel(_) => { sums.feature += row.seconds },
+            .NonFeature => { sums.non_feature += row.seconds },
+            .Unresolved => { sums.unresolved += row.seconds },
+        }
+    }
+    sums
+}
+
+priv fn span(move text: str, role: Role) -> Span {
+    Span { text, role }
+}
+
+/// CSV is for programs, so nothing in it stands out.
+priv fn csv_line(move text: str) -> Line {
+    Line { spans: [span(text, .Value)] }
+}
+
+priv fn role(key: RowKey) -> Role {
+    match key {
+        .Ticket(_) | .LabelValue(_) | .NoLabel(_) => .Value,
+        .NonFeature | .Unresolved => .Muted,
+    }
+}
+
+/// The name of a row in text.
+priv fn label(key: RowKey, tickets: Map<str, Ticket>) -> str {
+    match key {
+        .Ticket(ticket) => match summary_of(ticket, tickets) {
+            .Some(summary) => one_line("$ticket  $summary"),
+            .None => one_line(ticket),
+        },
+        .LabelValue(value) => one_line(value),
+        .NoLabel(name) => one_line("(no $name)"),
+        .NonFeature => "(non-feature)",
+        .Unresolved => "(unresolved)",
+    }
+}
+
+/// `text` with a space for each control character and line break. Names come from outside, and must not
+/// break a row in two or send codes to the terminal.
+priv fn one_line(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let breaks = c < 0x20 || (c >= 0x7f && c < 0xa0) || c == 0x2028 || c == 0x2029
+        out.push_scalar(if breaks { SPACE } else { c })
+    }
+    out
+}
+
+/// The length in characters of the longest label.
+priv fn label_width(rows: Vec<Row>, tickets: Map<str, Ticket>) -> u64 {
+    rows.fold(0) { width, row => std.num.max(width, label(row.key, tickets).char_count()) }
+}
+
+/// The label and the hours, lined up below those of other rows.
+priv fn cells(label: str, width: u64, seconds: i64) -> str {
+    let text = ""
+    text.push_pad_end(label, width, SPACE)
+    text.push("  ")
+    text.push_pad_start(hours(seconds), 6, SPACE)
+    text
+}
+
+priv fn push_percent(mut text: str, seconds: i64, total: i64) {
+    text.push("  ")
+    text.push_pad_start("${percent(seconds, total)}%", 4, SPACE)
+}
+
+/// The share of `total`, rounded half up.
+priv fn percent(seconds: i64, total: i64) -> i64 {
+    if total == 0 { 0 } else { (seconds * 200 + total) / (total * 2) }
+}
+
+/// The `ticket` and `status` fields of a row.
+priv fn csv_key(key: RowKey) -> str {
+    match key {
+        .Ticket(ticket) => "${csv_field(ticket)},ticket",
+        .LabelValue(value) => "${csv_field(value)},label",
+        .NoLabel(_) => ",no-label",
+        .NonFeature => ",non-feature",
+        .Unresolved => ",unresolved",
+    }
+}
+
+/// Quotes a field, as RFC 4180 describes, when it would otherwise break the row.
+priv fn csv_field(text: str) -> str {
+    let breaks = text.contains(",") || text.contains("\"") || text.contains("\n") || text.contains("\r")
+    if breaks { "\"${text.replace("\"", "\"\"")}\"" } else { text.clone() }
+}

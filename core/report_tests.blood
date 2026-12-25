@@ -1,0 +1,513 @@
+namespace worklog.core
+
+priv const MONDAY: str = "2026-05-04"
+priv const TUESDAY: str = "2026-05-05"
+
+priv fn interval_on(day: str, verdict: Verdict, seconds: i64) -> Interval fails { std.Malformed } {
+    let start = std.time.parse_rfc3339("${day}T10:00:00Z")?
+    Interval {
+        day: Day.parse(day)?,
+        block_id: "$day#1",
+        start,
+        end: std.time.Timestamp { ns: start.ns + seconds * 1_000_000_000 },
+        seconds,
+        verdict: verdict.clone(),
+        event_id: 1,
+    }
+}
+
+priv fn worked(day: str, ticket: str, seconds: i64) -> Interval fails { std.Malformed } {
+    interval_on(day, .Resolved { work: .Ticket(ticket.clone()), basis: .Auto(.High), anchor: 1 }, seconds)?
+}
+
+priv fn other(day: str, seconds: i64) -> Interval fails { std.Malformed } {
+    interval_on(day, .Resolved { work: .Other, basis: .Manual, anchor: 1 }, seconds)?
+}
+
+priv fn unresolved(day: str, seconds: i64) -> Interval fails { std.Malformed } {
+    interval_on(day, .Unresolved, seconds)?
+}
+
+priv fn add_ticket(mut tickets: Map<str, Ticket>, key: str, summary: Option<str>, kind: str, parent: Option<str>) {
+    tickets.insert(key.clone(), Ticket {
+        key: key.clone(),
+        summary: summary.clone(),
+        kind: .Some(kind.clone()),
+        parent_key: parent.clone(),
+        status: .None,
+        synced_at: "2026-05-04T08:00:00.000Z",
+    })
+}
+
+priv fn set_label(mut labels: Map<str, Map<str, str>>, ticket: str, key: str, value: str) {
+    let own = labels.lookup(ticket) ?? Map.new()
+    own.insert(key.clone(), value.clone())
+    labels.insert(ticket.clone(), move own)
+}
+
+/// The report as text, without anything known about the tickets.
+priv fn report(rows: Vec<Interval>, options: ReportOptions) -> str {
+    plain(render_report(rows, Map.new(), Map.new(), options))
+}
+
+/// The text with these lines.
+priv fn text(lines: Vec<str>) -> str {
+    let out = ""
+    for line in lines {
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+/// PROJ-1 and PROJ-2 are about docs, PROJ-3 is about search and PROJ-9 has no label.
+priv fn area_labels() -> Map<str, Map<str, str>> {
+    let labels: Map<str, Map<str, str>> = Map.new()
+    set_label(mut labels, "PROJ-1", "area", "docs")
+    set_label(mut labels, "PROJ-2", "area", "docs")
+    set_label(mut labels, "PROJ-3", "area", "search")
+    labels
+}
+
+test "hours round half up from raw seconds" {
+    let cases: Vec<(i64, str)> = [
+        (0, "0.0"), (179, "0.0"), (180, "0.1"), (450, "0.1"), (539, "0.1"), (540, "0.2"), (900, "0.3"),
+        (3419, "0.9"), (3420, "1.0"), (3600, "1.0"), (360_000, "100.0"), (3_599_999, "1000.0"),
+    ]
+    for c in cases { assert hours(c.0) == c.1 }
+}
+
+test "each line ends in a line break" {
+    assert plain([]) == ""
+    let spans: Vec<Span> = [Span { text: "a", role: .Heading }, Span { text: " b", role: .Muted }]
+    assert plain([Line { spans }, Line { spans: [] }]) == "a b\n\n"
+}
+
+test "totals come from raw seconds, not from the rounded rows" {
+    let rows: Vec<Interval> = [worked(MONDAY, "PROJ-1", 450)?, worked(MONDAY, "PROJ-2", 450)?]
+    assert report(rows, ReportOptions {}) == text([
+        "2026-05-04  PROJ-1     0.1",
+        "2026-05-04  PROJ-2     0.1",
+        "2026-05-04  total      0.3",
+    ])
+    assert report(rows, ReportOptions { view: .Totals, format: .Csv }) == text([
+        "ticket,status,hours,percent",
+        "PROJ-1,ticket,0.1,50",
+        "PROJ-2,ticket,0.1,50",
+        ",total,0.3,100",
+    ])
+}
+
+test "most hours come first, then names in order, then time without a ticket" {
+    let rows: Vec<Interval> = [
+        unresolved(MONDAY, 9000)?,
+        other(MONDAY, 1800)?,
+        worked(MONDAY, "PROJ-3", 7200)?,
+        worked(MONDAY, "PROJ-1", 3600)?,
+        worked(MONDAY, "PROJ-2", 7200)?,
+    ]
+    assert report(rows, ReportOptions { format: .Csv }) == text([
+        "day,ticket,status,hours",
+        "2026-05-04,PROJ-2,ticket,2.0",
+        "2026-05-04,PROJ-3,ticket,2.0",
+        "2026-05-04,PROJ-1,ticket,1.0",
+        "2026-05-04,,non-feature,0.5",
+        "2026-05-04,,unresolved,2.5",
+        "2026-05-04,,total,8.0",
+    ])
+    assert report(rows, ReportOptions {}) == text([
+        "2026-05-04  PROJ-2            2.0",
+        "2026-05-04  PROJ-3            2.0",
+        "2026-05-04  PROJ-1            1.0",
+        "2026-05-04  (non-feature)     0.5",
+        "2026-05-04  (unresolved)      2.5",
+        "2026-05-04  total             8.0",
+    ])
+}
+
+test "days come in order, each with its own total" {
+    let rows: Vec<Interval> = [
+        worked(TUESDAY, "PROJ-1", 3600)?,
+        worked(MONDAY, "PROJ-1", 1800)?,
+        worked(MONDAY, "PROJ-1", 1800)?,
+        other(TUESDAY, 360_000)?,
+    ]
+    assert report(rows, ReportOptions {}) == text([
+        "2026-05-04  PROJ-1            1.0",
+        "2026-05-04  total             1.0",
+        "2026-05-05  PROJ-1            1.0",
+        "2026-05-05  (non-feature)   100.0",
+        "2026-05-05  total           101.0",
+    ])
+}
+
+test "a sub-task folds into its parent when the tracker knows both" {
+    let tickets: Map<str, Ticket> = Map.new()
+    add_ticket(mut tickets, "PROJ-1", .Some("Child"), "Sub-task", .Some("PROJ-7"))
+    add_ticket(mut tickets, "PROJ-7", .Some("Parent"), "Story", .None)
+    add_ticket(mut tickets, "PROJ-2", .Some("Alone"), "Story", .None)
+    add_ticket(mut tickets, "PROJ-3", .None, "Sub-task", .Some("PROJ-7"))
+    add_ticket(mut tickets, "PROJ-4", .Some("Parent never synced"), "Sub-task", .Some("PROJ-8"))
+    add_ticket(mut tickets, "PROJ-5", .Some("Parent without summary"), "Sub-task", .Some("OPS-5"))
+    add_ticket(mut tickets, "OPS-5", .None, "Story", .None)
+    add_ticket(mut tickets, "PROJ-6", .Some("Not a sub-task"), "Story", .Some("PROJ-7"))
+    let rows: Vec<Interval> = [
+        worked(MONDAY, "PROJ-1", 3600)?,
+        worked(MONDAY, "PROJ-7", 3600)?,
+        worked(MONDAY, "PROJ-2", 1800)?,
+        worked(MONDAY, "PROJ-9", 900)?,
+        worked(MONDAY, "PROJ-3", 800)?,
+        worked(MONDAY, "PROJ-4", 700)?,
+        worked(MONDAY, "PROJ-5", 600)?,
+        worked(MONDAY, "PROJ-6", 500)?,
+    ]
+    let options = ReportOptions { group_by: .Some("story"), format: .Csv }
+    assert plain(render_report(rows, tickets, Map.new(), options)) == text([
+        "day,ticket,status,hours",
+        "2026-05-04,PROJ-7,ticket,2.0",
+        "2026-05-04,PROJ-2,ticket,0.5",
+        "2026-05-04,PROJ-9,ticket,0.3",
+        "2026-05-04,PROJ-3,ticket,0.2",
+        "2026-05-04,PROJ-4,ticket,0.2",
+        "2026-05-04,PROJ-5,ticket,0.2",
+        "2026-05-04,PROJ-6,ticket,0.1",
+        "2026-05-04,,total,3.5",
+    ])
+    let ungrouped = plain(render_report(rows, tickets, Map.new(), ReportOptions { format: .Csv }))
+    assert ungrouped.contains("PROJ-1,ticket,1.0")
+}
+
+test "the names of sub-task types are configurable" {
+    let tickets: Map<str, Ticket> = Map.new()
+    add_ticket(mut tickets, "PROJ-1", .Some("Child"), "Teilaufgabe", .Some("PROJ-7"))
+    add_ticket(mut tickets, "PROJ-2", .Some("Other child"), "Sub-task", .Some("PROJ-7"))
+    add_ticket(mut tickets, "PROJ-7", .Some("Parent"), "Story", .None)
+    let rows: Vec<Interval> = [worked(MONDAY, "PROJ-1", 7200)?, worked(MONDAY, "PROJ-2", 3600)?]
+    let options = ReportOptions { group_by: .Some("story"), subtask_types: ["Teilaufgabe"] }
+    assert plain(render_report(rows, tickets, Map.new(), options)) == text([
+        "2026-05-04  PROJ-7  Parent          2.0",
+        "2026-05-04  PROJ-2  Other child     1.0",
+        "2026-05-04  total                   3.0",
+    ])
+}
+
+test "a ticket's summary follows its key" {
+    let tickets: Map<str, Ticket> = Map.new()
+    add_ticket(mut tickets, "PROJ-1", .Some("Fix login"), "Story", .None)
+    add_ticket(mut tickets, "PROJ-2", .None, "Story", .None)
+    let rows: Vec<Interval> = [worked(MONDAY, "PROJ-1", 3600)?, worked(TUESDAY, "PROJ-2", 1800)?]
+    assert plain(render_report(rows, tickets, Map.new(), ReportOptions {})) == text([
+        "2026-05-04  PROJ-1  Fix login     1.0",
+        "2026-05-04  total                 1.0",
+        "2026-05-05  PROJ-2                0.5",
+        "2026-05-05  total                 0.5",
+    ])
+    assert plain(render_report(rows, tickets, Map.new(), ReportOptions { view: .Totals })) == text([
+        "PROJ-1  Fix login     1.0   67%",
+        "PROJ-2                0.5   33%",
+        "total                 1.5  100%",
+    ])
+}
+
+test "by day, each day is one line" {
+    let rows: Vec<Interval> = [
+        worked(TUESDAY, "PROJ-1", 7200)?,
+        worked(MONDAY, "PROJ-1", 1800)?,
+        worked(MONDAY, "PROJ-2", 1800)?,
+        other(MONDAY, 1800)?,
+        unresolved(MONDAY, 900)?,
+    ]
+    assert report(rows, ReportOptions { view: .ByDay }) == text([
+        "2026-05-04  feature 1.0  non-feature 0.5  unresolved 0.3  total 1.8",
+        "2026-05-05  feature 2.0  non-feature 0.0  unresolved 0.0  total 2.0",
+    ])
+    assert report(rows, ReportOptions { view: .ByDay, format: .Csv }) == text([
+        "day,feature_hours,non_feature_hours,unresolved_hours,total_hours",
+        "2026-05-04,1.0,0.5,0.3,1.8",
+        "2026-05-05,2.0,0.0,0.0,2.0",
+    ])
+}
+
+test "totals add up a ticket's days and its folded sub-tasks" {
+    let tickets: Map<str, Ticket> = Map.new()
+    add_ticket(mut tickets, "PROJ-1", .Some("Child"), "Sub-task", .Some("PROJ-7"))
+    add_ticket(mut tickets, "PROJ-7", .Some("Parent"), "Story", .None)
+    let rows: Vec<Interval> = [
+        worked(MONDAY, "PROJ-1", 3600)?,
+        worked(TUESDAY, "PROJ-1", 3600)?,
+        other(MONDAY, 1800)?,
+        unresolved(TUESDAY, 900)?,
+    ]
+    let options = ReportOptions { group_by: .Some("story"), view: .Totals }
+    assert plain(render_report(rows, tickets, Map.new(), options)) == text([
+        "PROJ-7  Parent     2.0   73%",
+        "(non-feature)      0.5   18%",
+        "(unresolved)       0.3    9%",
+        "total              2.8  100%",
+    ])
+    let csv = ReportOptions { group_by: .Some("story"), view: .Totals, format: .Csv }
+    assert plain(render_report(rows, tickets, Map.new(), csv)) == text([
+        "ticket,status,hours,percent",
+        "PROJ-7,ticket,2.0,73",
+        ",non-feature,0.5,18",
+        ",unresolved,0.3,9",
+        ",total,2.8,100",
+    ])
+}
+
+test "a ticket's days together decide its place in the totals" {
+    let rows: Vec<Interval> = [
+        worked(MONDAY, "PROJ-1", 5400)?,
+        worked(MONDAY, "PROJ-2", 3600)?,
+        worked(TUESDAY, "PROJ-2", 3600)?,
+    ]
+    assert report(rows, ReportOptions { view: .Totals }) == text([
+        "PROJ-2     2.0   57%",
+        "PROJ-1     1.5   43%",
+        "total      3.5  100%",
+    ])
+    assert report(rows, ReportOptions { view: .Totals, format: .Csv }) == text([
+        "ticket,status,hours,percent",
+        "PROJ-2,ticket,2.0,57",
+        "PROJ-1,ticket,1.5,43",
+        ",total,3.5,100",
+    ])
+}
+
+test "a report without rows" {
+    assert report([], ReportOptions {}) == "\n"
+    assert report([], ReportOptions { format: .Csv }) == "day,ticket,status,hours\n"
+    assert report([], ReportOptions { view: .ByDay }) == "\n"
+    assert report([], ReportOptions { view: .ByDay, format: .Csv })
+        == "day,feature_hours,non_feature_hours,unresolved_hours,total_hours\n"
+    assert report([], ReportOptions { view: .Totals }) == "total     0.0    0%\n"
+    assert report([], ReportOptions { view: .Totals, format: .Csv })
+        == "ticket,status,hours,percent\n,total,0.0,0\n"
+}
+
+test "any other grouping is a label" {
+    let rows: Vec<Interval> = [
+        worked(MONDAY, "PROJ-1", 3600)?,
+        worked(MONDAY, "PROJ-2", 1800)?,
+        worked(MONDAY, "PROJ-3", 900)?,
+        worked(MONDAY, "PROJ-9", 900)?,
+        worked(MONDAY, "OPS-1", 900)?,
+        other(MONDAY, 900)?,
+    ]
+    let area: Option<str> = .Some("area")
+    let totals = ReportOptions { group_by: area.clone(), view: .Totals }
+    assert plain(render_report(rows, Map.new(), area_labels(), totals)) == text([
+        "docs              1.5   60%",
+        "(no area)         0.5   20%",
+        "search            0.3   10%",
+        "(non-feature)     0.3   10%",
+        "total             2.5  100%",
+    ])
+    let per_day = ReportOptions { group_by: area.clone(), format: .Csv }
+    assert plain(render_report(rows, Map.new(), area_labels(), per_day)) == text([
+        "day,ticket,status,hours",
+        "2026-05-04,docs,label,1.5",
+        "2026-05-04,,no-label,0.5",
+        "2026-05-04,search,label,0.3",
+        "2026-05-04,,non-feature,0.3",
+        "2026-05-04,,total,2.5",
+    ])
+    let by_day = ReportOptions { group_by: area, view: .ByDay }
+    assert plain(render_report(rows, Map.new(), area_labels(), by_day)) == text([
+        "2026-05-04  feature 2.3  non-feature 0.3  unresolved 0.0  total 2.5",
+    ])
+}
+
+test "by day, a label grouping keeps all three kinds of time apart" {
+    let rows: Vec<Interval> = [
+        worked(MONDAY, "PROJ-1", 7200)?,
+        worked(MONDAY, "PROJ-9", 3600)?,
+        other(MONDAY, 1800)?,
+        unresolved(MONDAY, 5400)?,
+    ]
+    let by_day = ReportOptions { group_by: .Some("area"), view: .ByDay }
+    assert plain(render_report(rows, Map.new(), area_labels(), by_day)) == text([
+        "2026-05-04  feature 3.0  non-feature 0.5  unresolved 1.5  total 5.0",
+    ])
+    let csv = ReportOptions { group_by: .Some("area"), view: .ByDay, format: .Csv }
+    assert plain(render_report(rows, Map.new(), area_labels(), csv)) == text([
+        "day,feature_hours,non_feature_hours,unresolved_hours,total_hours",
+        "2026-05-04,3.0,0.5,1.5,5.0",
+    ])
+}
+
+test "tickets without the label come after a value with as many hours" {
+    let labels: Map<str, Map<str, str>> = Map.new()
+    set_label(mut labels, "PROJ-1", "area", "zoo")
+    let rows: Vec<Interval> = [worked(MONDAY, "PROJ-9", 3600)?, worked(MONDAY, "PROJ-1", 3600)?]
+    let options = ReportOptions { group_by: .Some("area") }
+    assert plain(render_report(rows, Map.new(), labels, options)) == text([
+        "2026-05-04  zoo           1.0",
+        "2026-05-04  (no area)     1.0",
+        "2026-05-04  total         2.0",
+    ])
+}
+
+test "every filter must match and any exclude drops the row" {
+    let labels = area_labels()
+    set_label(mut labels, "PROJ-1", "size", "big")
+    set_label(mut labels, "PROJ-4", "rule", "x=y")
+    set_label(mut labels, "PROJ-5", "rule", "")
+    let rows: Vec<Interval> = [
+        worked(MONDAY, "PROJ-1", 60)?,
+        worked(MONDAY, "PROJ-2", 50)?,
+        worked(MONDAY, "PROJ-3", 40)?,
+        worked(MONDAY, "PROJ-4", 30)?,
+        worked(MONDAY, "PROJ-5", 20)?,
+        worked(MONDAY, "PROJ-9", 10)?,
+        other(MONDAY, 5)?,
+        unresolved(MONDAY, 5)?,
+    ]
+    let cases: Vec<(Vec<str>, Vec<str>, str)> = [
+        ([], [], "PROJ-1 PROJ-2 PROJ-3 PROJ-4 PROJ-5 PROJ-9 non-feature unresolved"),
+        (["area"], [], "PROJ-1 PROJ-2 PROJ-3"),
+        (["area=docs"], [], "PROJ-1 PROJ-2"),
+        (["area=docs", "size"], [], "PROJ-1"),
+        (["rule=x=y"], [], "PROJ-4"),
+        (["rule="], [], "PROJ-5"),
+        (["=x"], [], ""),
+        ([], ["area=docs"], "PROJ-3 PROJ-4 PROJ-5 PROJ-9 non-feature unresolved"),
+        ([], ["area=docs", "rule"], "PROJ-3 PROJ-9 non-feature unresolved"),
+        (["area"], ["size=big"], "PROJ-2 PROJ-3"),
+    ]
+    for c in cases {
+        let options = ReportOptions { format: .Csv, view: .Totals, filters: c.0.clone(), excludes: c.1.clone() }
+        let lines = plain(render_report(rows, Map.new(), labels, options)).lines()
+        let names: Vec<str> = []
+        for line in lines.view_of()[1..lines.len() - 1] {
+            let fields = line.split(",")
+            names.push(if fields[0].is_empty() { fields[1].clone() } else { fields[0].clone() })
+        }
+        assert std.text.join(names, " ") == c.2
+    }
+}
+
+test "a filter on the grouping's label leaves no row for tickets without it" {
+    let rows: Vec<Interval> = [
+        worked(MONDAY, "PROJ-1", 7200)?,
+        worked(MONDAY, "PROJ-3", 3600)?,
+        worked(MONDAY, "PROJ-9", 3600)?,
+        other(MONDAY, 3600)?,
+    ]
+    let area: Option<str> = .Some("area")
+    let only_labelled = ReportOptions { group_by: area.clone(), view: .Totals, filters: ["area"] }
+    assert plain(render_report(rows, Map.new(), area_labels(), only_labelled)) == text([
+        "docs       2.0   67%",
+        "search     1.0   33%",
+        "total      3.0  100%",
+    ])
+    let without_docs = ReportOptions { group_by: area, view: .Totals, excludes: ["area=docs"] }
+    assert plain(render_report(rows, Map.new(), area_labels(), without_docs)) == text([
+        "search            1.0   33%",
+        "(no area)         1.0   33%",
+        "(non-feature)     1.0   33%",
+        "total             3.0  100%",
+    ])
+}
+
+test "filters look at the ticket's own labels, not its parent's" {
+    let tickets: Map<str, Ticket> = Map.new()
+    add_ticket(mut tickets, "PROJ-1", .Some("Child"), "Sub-task", .Some("PROJ-7"))
+    add_ticket(mut tickets, "PROJ-7", .Some("Parent"), "Story", .None)
+    let labels: Map<str, Map<str, str>> = Map.new()
+    set_label(mut labels, "PROJ-7", "area", "docs")
+    let rows: Vec<Interval> = [worked(MONDAY, "PROJ-1", 3600)?, worked(MONDAY, "PROJ-7", 1800)?]
+    let options = ReportOptions { group_by: .Some("story"), format: .Csv, filters: ["area"] }
+    assert plain(render_report(rows, tickets, labels, options)) == text([
+        "day,ticket,status,hours",
+        "2026-05-04,PROJ-7,ticket,0.5",
+        "2026-05-04,,total,0.5",
+    ])
+}
+
+test "CSV quotes only the fields that need it" {
+    let labels: Map<str, Map<str, str>> = Map.new()
+    let values: Vec<(str, str)> = [
+        ("a,b", "\"a,b\""), ("say \"hi\"", "\"say \"\"hi\"\"\""), ("a\nb", "\"a\nb\""), ("a\rb", "\"a\rb\""),
+        ("it's; a\tb", "it's; a\tb"),
+    ]
+    let rows: Vec<Interval> = []
+    let per_day = "day,ticket,status,hours\n"
+    let totals = "ticket,status,hours,percent\n"
+    let seconds = 3600 * values.len().to_i64()
+    for i in 0..values.len() {
+        set_label(mut labels, "PROJ-$i", "area", values[i].0)
+        // Descending, so the rows stay in the order of `values`.
+        rows.push(worked(MONDAY, "PROJ-$i", seconds)?)
+        per_day.push("2026-05-04,${values[i].1},label,${hours(seconds)}\n")
+        seconds -= 3600
+    }
+    per_day.push("2026-05-04,,total,15.0\n")
+    let options = ReportOptions { group_by: .Some("area"), format: .Csv }
+    assert plain(render_report(rows, Map.new(), labels, options)) == per_day
+    let percents: Vec<u64> = [33, 27, 20, 13, 7]
+    for i in 0..values.len() { totals.push("${values[i].1},label,${5 - i}.0,${percents[i]}\n") }
+    totals.push(",total,15.0,100\n")
+    let options = ReportOptions { group_by: .Some("area"), format: .Csv, view: .Totals }
+    assert plain(render_report(rows, Map.new(), labels, options)) == totals
+}
+
+test "control characters and line breaks become spaces in text" {
+    let tickets: Map<str, Ticket> = Map.new()
+    add_ticket(mut tickets, "PROJ-1", .Some("a\nb\u{1b}[31mc\td\u{7f}e\u{9b}f\u{2028}g"), "Story", .None)
+    let rows: Vec<Interval> = [worked(MONDAY, "PROJ-1", 3600)?]
+    assert plain(render_report(rows, tickets, Map.new(), ReportOptions { view: .Totals })) == text([
+        "PROJ-1  a b [31mc d e f g     1.0  100%",
+        "total                         1.0  100%",
+    ])
+    let labels: Map<str, Map<str, str>> = Map.new()
+    set_label(mut labels, "PROJ-1", "a\nb", "c\rd")
+    let grouped = ReportOptions { group_by: .Some("a\nb") }
+    assert plain(render_report(rows, Map.new(), labels, grouped)) == text([
+        "2026-05-04  c d       1.0",
+        "2026-05-04  total     1.0",
+    ])
+    assert plain(render_report(rows, Map.new(), Map.new(), grouped)) == text([
+        "2026-05-04  (no a b)     1.0",
+        "2026-05-04  total        1.0",
+    ])
+}
+
+test "columns count characters, not bytes" {
+    let tickets: Map<str, Ticket> = Map.new()
+    add_ticket(mut tickets, "PROJ-1", .Some("Café 🚲"), "Story", .None)
+    let rows: Vec<Interval> = [worked(MONDAY, "PROJ-1", 3600)?]
+    assert plain(render_report(rows, tickets, Map.new(), ReportOptions {})) == text([
+        "2026-05-04  PROJ-1  Café 🚲     1.0",
+        "2026-05-04  total              1.0",
+    ])
+}
+
+test "time without a ticket is muted and the total stands out" {
+    let rows: Vec<Interval> = [worked(MONDAY, "PROJ-1", 3600)?, other(MONDAY, 60)?, unresolved(MONDAY, 60)?]
+    for view in [View.PerDay, View.Totals] {
+        let lines = render_report(rows, Map.new(), Map.new(), ReportOptions { view })
+        let roles: Vec<Role> = []
+        for line in lines { roles.push(line.spans[line.spans.len() - 1].role) }
+        assert roles == [.Value, .Muted, .Muted, .Heading]
+    }
+}
+
+test "each part of a line has its role" {
+    let rows: Vec<Interval> = [worked(MONDAY, "PROJ-1", 3600)?, other(MONDAY, 1800)?, unresolved(MONDAY, 5400)?]
+    let per_day = render_report(rows, Map.new(), Map.new(), ReportOptions {})
+    assert per_day[0].spans == [
+        Span { text: "2026-05-04  ", role: .Muted },
+        Span { text: "PROJ-1            1.0", role: .Value },
+    ]
+    let by_day = render_report(rows, Map.new(), Map.new(), ReportOptions { view: .ByDay })
+    assert by_day[0].spans == [
+        Span { text: "2026-05-04", role: .Heading },
+        Span { text: "  feature ", role: .Muted },
+        Span { text: "1.0", role: .Value },
+        Span { text: "  non-feature 0.5  unresolved 1.5", role: .Muted },
+        Span { text: "  total 3.0", role: .Heading },
+    ]
+    let csv = render_report(rows, Map.new(), Map.new(), ReportOptions { format: .Csv })
+    assert csv[1].spans == [Span { text: "2026-05-04,PROJ-1,ticket,1.0", role: .Value }]
+}

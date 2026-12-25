@@ -1,0 +1,37 @@
+namespace worklog.core
+
+/// What a piece of text is for. Whoever prints it chooses the colours.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Title
+    Heading
+    Value
+    Muted
+    Command
+    Ok
+    Refused
+    Unknown
+}
+
+/// A piece of a line.
+@derive(Eq, Show)
+pub struct Span {
+    pub text: str
+    pub role: Role
+}
+
+/// One line of output. Its text is that of its spans, joined.
+@derive(Eq, Show)
+pub struct Line {
+    pub spans: Vec<Span>
+}
+
+/// The text of the lines, each followed by a line break.
+pub fn plain(lines: Vec<Line>) -> str {
+    let out = ""
+    for line in lines {
+        for span in line.spans { out.push(span.text) }
+        out.push("\n")
+    }
+    out
+}
