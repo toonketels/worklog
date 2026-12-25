@@ -1,0 +1,44 @@
+namespace worklog.core
+
+priv const NANOS_PER_MILLI: i64 = 1_000_000
+
+priv const EXCERPT_CODE_POINTS: u64 = 120
+
+/// `at` in UTC with exactly three decimals, `2026-05-04T09:10:00.000Z`, so that text order is time order.
+pub fn format_ts(at: std.time.Timestamp) -> str {
+    let nanos = std.time.format_civil(std.time.utc(at), "%FT%T.%N")
+    "${nanos[0..nanos.len() - 6]}Z"
+}
+
+/// Reads an RFC 3339 instant with any offset, floored to the millisecond.
+pub fn parse_ts(s: str) -> std.time.Timestamp fails { std.Malformed } {
+    let at = std.time.parse_rfc3339(s)?
+    std.time.Timestamp { ns: at.ns.div_floor(NANOS_PER_MILLI) * NANOS_PER_MILLI }
+}
+
+/// `m` as `key=value;key=value`, sorted by key. A `;` in a value becomes `_`.
+pub fn encode_context(m: Map<str, str>) -> str {
+    let entries = m.entries()
+    entries.sort_by { a, b => a.0.cmp(b.0) }
+    std.text.join(["${entry.0}=${entry.1.replace(";", "_")}" for entry in entries], ";")
+}
+
+/// Reads what `encode_context` wrote. Parts without a `=` are skipped.
+pub fn decode_context(s: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for part in s.split(";") {
+        if (try std.text.split_once(part, "=")) is .Ok(pair) {
+            m.insert(pair.before.clone(), pair.after.clone())
+        }
+    }
+    m
+}
+
+/// The first 120 code points of `s`, with nothing added when it is cut.
+pub fn excerpt(s: str) -> str {
+    let chars = s.chars()
+    for _ in 0..EXCERPT_CODE_POINTS {
+        if chars.next() is .None { return s.clone() }
+    }
+    s[0..chars.at]
+}

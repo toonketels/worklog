@@ -1,0 +1,98 @@
+namespace worklog.core
+
+test "timestamps are UTC with exactly three decimals" {
+    assert format_ts(parse_ts("2026-05-04T11:10:00+02:00")?) == "2026-05-04T09:10:00.000Z"
+    assert format_ts(parse_ts("2026-05-04T09:10:00.123999Z")?) == "2026-05-04T09:10:00.123Z"
+}
+
+test "timestamps before 1970 are floored too" {
+    let at = parse_ts("1969-12-31T23:59:59.999999Z")?
+    assert at.ns == -1_000_000
+    assert format_ts(at) == "1969-12-31T23:59:59.999Z"
+    assert format_ts(std.time.Timestamp { ns: -1 }) == "1969-12-31T23:59:59.999Z"
+}
+
+test "formatted timestamps sort in time order" {
+    let earlier = format_ts(parse_ts("2026-07-11T09:15:00Z")?)
+    let later = format_ts(parse_ts("2026-07-11T09:15:00.100Z")?)
+    assert earlier == "2026-07-11T09:15:00.000Z"
+    assert later == "2026-07-11T09:15:00.100Z"
+    assert earlier < later
+}
+
+test "parse_ts accepts offsets and keeps milliseconds" {
+    assert parse_ts("2026-06-29T09:25:13+02:00")? == parse_ts("2026-06-29T07:25:13Z")?
+    assert format_ts(parse_ts("2026-07-11T01:27:10.635Z")?) == "2026-07-11T01:27:10.635Z"
+}
+
+test "parse_ts refuses text without a time or an offset" {
+    for text in ["", "yesterday", "2026-05-04", "2026-05-04T09:10:00"] {
+        assert (try parse_ts(text)).is_err()
+    }
+}
+
+test "context is sorted and cannot contain its separator" {
+    let m: Map<str, str> = Map.new()
+    m.insert("mentions", "PROJ-1,PROJ-2")
+    m.insert("branch", "a;b")
+    assert encode_context(m) == "branch=a_b;mentions=PROJ-1,PROJ-2"
+}
+
+test "context survives a round trip" {
+    let m: Map<str, str> = Map.new()
+    m.insert("mentions", "PROJ-1,PROJ-2")
+    m.insert("branch", "PROJ-31-x")
+    m.insert("query", "a=b")
+    assert decode_context(encode_context(m)) == m
+}
+
+test "decode_context skips parts without a key and value" {
+    assert decode_context("").is_empty()
+    assert decode_context("  ").is_empty()
+    let m = decode_context("junk;branch=main;")
+    assert m.len() == 1
+    assert m.get("branch")? == "main"
+}
+
+test "excerpt keeps 120 code points and adds nothing" {
+    assert excerpt("short") == "short"
+    assert excerpt("") == ""
+    assert excerpt("x".repeat(120)) == "x".repeat(120)
+    assert excerpt("x".repeat(200)) == "x".repeat(120)
+    assert excerpt("🙂".repeat(130)) == "🙂".repeat(120)
+}
+
+test "a day reads and prints as a date" {
+    assert Day.parse("2026-05-04")?.to_str() == "2026-05-04"
+    for text in ["", "2026-5-4", "2026-02-30", "2026-05-04T00:00:00Z"] {
+        assert (try Day.parse(text)).is_err()
+    }
+}
+
+test "adding days crosses month and year ends" {
+    assert Day.parse("2026-04-30")?.add_days(1).to_str() == "2026-05-01"
+    assert Day.parse("2028-02-28")?.add_days(1).to_str() == "2028-02-29"
+    assert Day.parse("2026-01-01")?.add_days(-1).to_str() == "2025-12-31"
+}
+
+test "days are ordered by date" {
+    let first = Day.parse("2026-04-30")?
+    let second = Day.parse("2026-05-01")?
+    assert first < second
+    assert first != second
+    assert first.add_days(1) == second
+}
+
+test "a manual decision has high confidence, an automatic one its own" {
+    assert Basis.Manual.confidence() == .High
+    assert Basis.Auto(.High).confidence() == .High
+    assert Basis.Auto(.Med).confidence() == .Med
+    assert Basis.Auto(.Low).confidence() == .Low
+}
+
+test "only a low automatic decision is not deciding" {
+    assert Basis.Manual.is_deciding()
+    assert Basis.Auto(.High).is_deciding()
+    assert Basis.Auto(.Med).is_deciding()
+    assert !Basis.Auto(.Low).is_deciding()
+}

@@ -1,0 +1,63 @@
+namespace worklog
+
+priv const LAYERS: [str; 4] = ["core", "store", "integrations", "cli"]
+
+/// Files whose path starts with `path` may name `layer`.
+priv struct Rule {
+    path: str
+    layer: str
+}
+
+/// Besides these, every file may name its own layer.
+priv const RULES: [Rule; 7] = [
+    Rule { path: "store/", layer: "core" },
+    Rule { path: "integrations/", layer: "core" },
+    Rule { path: "cli/", layer: "core" },
+    Rule { path: "cli/", layer: "store" },
+    Rule { path: "cli/config.blood", layer: "integrations" },
+    Rule { path: "cli/wire.blood", layer: "integrations" },
+    Rule { path: "main.blood", layer: "cli" },
+]
+
+priv fn may_name(path: str, layer: str) -> bool {
+    for rule in RULES {
+        if path.starts_with(rule.path) && rule.layer == layer { return true }
+    }
+    path.starts_with("$layer/")
+}
+
+/// One message for each layer that `source`, the text of the file at `path`, names against the rules.
+priv fn violations(path: str, source: str) -> Vec<str> {
+    [
+        "$path uses $layer"
+        for layer in LAYERS
+        if source.contains("worklog.$layer") && !may_name(path, layer)
+    ]
+}
+
+/// The violations in a layer's folder. Test files may use any layer.
+priv fn violations_in(layer: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let found: Vec<str> = []
+    if !std.sys.Fs.exists(layer)? { return found }
+    for file in std.sys.Fs.list(layer)? {
+        if file.name.ends_with(".blood") && !file.name.ends_with("_tests.blood") {
+            let path = "$layer/${file.name}"
+            found.append_move(violations(path, std.sys.Fs.read_text(path)?))
+        }
+    }
+    found
+}
+
+test "layers only depend downwards" {
+    provide { std.sys.SystemFs } {
+        for layer in LAYERS {
+            assert violations_in(layer)? == []
+        }
+        assert violations("main.blood", std.sys.Fs.read_text("main.blood")?) == []
+    }
+    assert violations("core/x.blood", "worklog.store.all_events()") == ["core/x.blood uses store"]
+    assert violations("store/x.blood", "worklog.core.Event worklog.cli.x()") == ["store/x.blood uses cli"]
+    assert violations("cli/help.blood", "worklog.integrations.x()") == ["cli/help.blood uses integrations"]
+    assert violations("cli/wire.blood", "worklog.integrations.x()") == []
+    assert violations("main.blood", "worklog.store.x() worklog.cli.x()") == ["main.blood uses store"]
+}

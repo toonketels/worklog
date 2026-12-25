@@ -1,0 +1,104 @@
+namespace worklog.core
+
+/// Something that happened, as a source reports it.
+@derive(Eq, Show)
+pub struct RawEvent {
+    /// The source's own id for the event. Reporting it again must not add a second event.
+    pub external_id: str
+    pub at: std.time.Timestamp
+    pub repo: Option<str>
+    pub kind: str
+    pub detail: str
+    pub context: Map<str, str>
+}
+
+/// An event in the store.
+@derive(Eq, Show)
+pub struct Event {
+    pub id: i64
+    /// Unique across all sources.
+    pub natural_key: str
+    pub at: std.time.Timestamp
+    pub source: str
+    pub repo: Option<str>
+    pub kind: str
+    pub detail: str
+    pub context: Map<str, str>
+}
+
+/// How sure an automatic decision is.
+@derive(Copy, Eq, Show)
+pub enum Confidence {
+    High
+    Med
+    Low
+}
+
+/// Who decided what an event was for: a person, or a rule.
+@derive(Copy, Eq, Show)
+pub enum Basis {
+    Manual
+    Auto(Confidence)
+}
+
+/// The confidence in a decision. A person's decision is always `High`.
+pub fn Basis.confidence(b: Basis) -> Confidence {
+    match b {
+        .Manual => .High,
+        .Auto(confidence) => confidence,
+    }
+}
+
+/// Whether a decision settles what the event was for. Only an automatic `Low` one doesn't.
+pub fn Basis.is_deciding(b: Basis) -> bool {
+    b != .Auto(.Low)
+}
+
+/// What time was spent on.
+@derive(Eq, Show)
+pub enum Work {
+    /// The key of a ticket.
+    Ticket(str)
+    /// Time that belongs to no ticket.
+    Other
+}
+
+/// A calendar day, without a time zone.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Day {
+    /// Days since 1970-01-01.
+    priv n: i64
+}
+
+/// Reads a date written as `2026-05-04`.
+pub fn Day.parse(s: str) -> Day fails { std.Malformed } {
+    Day { n: std.time.days_from_civil(std.time.parse_date(s)?) }
+}
+
+/// The day written as `2026-05-04`.
+pub fn Day.to_str(d: Day) -> str {
+    std.time.format_date(std.time.civil_from_days(d.n))
+}
+
+/// The day `n` days later, or earlier when `n` is negative.
+pub fn Day.add_days(d: Day, n: i64) -> Day {
+    Day { n: d.n + n }
+}
+
+/// Which events a repeatable command works on.
+@derive(Copy, Eq, Show)
+pub enum Scope {
+    /// Only what no earlier run has handled.
+    NewOnly
+    All
+}
+
+/// The decision about what one event was for.
+@derive(Eq, Show)
+pub struct Attribution {
+    pub event_id: i64
+    pub work: Work
+    /// Why, in words for the user.
+    pub reason: str
+    pub basis: Basis
+}
