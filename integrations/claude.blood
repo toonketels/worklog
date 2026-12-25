@@ -3,5 +3,288 @@ namespace worklog.integrations
 /// Where Claude Code prompts are read from.
 @derive(Eq, Show)
 pub struct ClaudeConfig {
+    /// The folder with a folder of session files for each project.
     pub projects_dir: str
+}
+
+priv const CLAUDE: str = "claude"
+
+/// How many bytes of a session file are read at a time. Files can be larger than memory.
+priv const READ_SIZE: u64 = 1_048_576
+
+priv const BRANCH_LABEL: str = "Current branch: "
+
+/// What a text starts with when the program wrote it, though the record says that the user did.
+priv const HARNESS_TAGS: [str; 6] = [
+    "<task-notification>",
+    "<command-message>",
+    "<command-name>",
+    "<local-command-caveat>",
+    "<local-command-stdout>",
+    "<system-reminder>",
+]
+
+/// A file with one JSON record a line.
+priv struct SessionFile {
+    path: str
+    /// The name of its folder: the path of the project, with `-` for each `/`.
+    folder: str
+}
+
+/// A string from a record.
+priv struct Text {
+    value: str
+    /// Whether half a surrogate pair in it was replaced.
+    mended: bool
+}
+
+/// The text of a message.
+priv struct Message {
+    /// Its text blocks, one a line.
+    text: str
+    /// Whether the user can have typed it: it has text, and no result of a tool.
+    typed: bool
+}
+
+/// The prompts in the session files, file by file in path order. `repos` are the names of known
+/// repositories. Without a projects folder there are no prompts.
+pub fn scan_claude(c: ClaudeConfig, repos: Vec<str>, options: worklog.core.Sources.ScanOptions) -> Vec<worklog.core.RawEvent>
+needs { std.sys.Fs, worklog.core.Progress } fails { worklog.core.Sources.Error } {
+    defer worklog.core.Progress.finish(CLAUDE)
+    let files = session_files(c.projects_dir)?
+    let found: Vec<worklog.core.RawEvent> = []
+    for i in 0..files.len() {
+        // A file can be gone by now, or closed to us. The others still count.
+        found.append_move(prompts_in(files[i], repos, options) ?? [])
+        worklog.core.Progress.step(CLAUDE, i + 1, files.len())
+    }
+    found
+}
+
+/// The `.jsonl` files directly in the folders directly in `projects_dir`, in path order.
+priv fn session_files(projects_dir: str) -> Vec<SessionFile>
+needs { std.sys.Fs } fails { worklog.core.Sources.Error } {
+    let folders = try { names_in(projects_dir)? } catch {
+        std.sys.IoError { kind, .. } => {
+            // A file in place of a folder above it gives `.NotDir` too, and then nothing is there.
+            let missing = kind is .NotFound || (kind is .NotDir && !(std.sys.Fs.exists(projects_dir) ?? true))
+            if missing { return [] }
+            fail worklog.core.Sources.Error {
+                source: CLAUDE.clone(),
+                message: "can't read $projects_dir: ${kind.message()}",
+            }
+        },
+    }
+    let files: Vec<SessionFile> = []
+    for folder in folders {
+        let path = std.path.join(projects_dir, folder)
+        // What can't be listed holds no sessions: a file, a closed folder, a link to nothing.
+        for name in names_in(path) ?? [] {
+            if name.ends_with(".jsonl") {
+                files.push(SessionFile { path: std.path.join(path, name), folder: folder.clone() })
+            }
+        }
+    }
+    files
+}
+
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(folder)?]
+    names.sort()
+    names
+}
+
+/// What is known of a session file so far.
+priv struct Session {
+    prompts: Vec<worklog.core.RawEvent>
+    /// The first branch it names.
+    branch: Option<str>
+}
+
+/// The prompts in one file, each with the first branch that the file names.
+priv fn prompts_in(file: SessionFile, repos: Vec<str>, options: worklog.core.Sources.ScanOptions) -> Vec<worklog.core.RawEvent>
+needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Opening a pipe the ordinary way waits for a writer.
+    let fd = std.sys.Fs.open(file.path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let session = Session { prompts: [], branch: .None }
+    let doc = std.json.Doc.new()
+    // The bytes from the start of the current line on.
+    let pending = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    while true {
+        let searched = pending.len()
+        let count = std.sys.Fs.read_at(fd, offset, READ_SIZE, mut pending)?
+        offset += count
+        let start: u64 = 0
+        let end = std.bytes.find_byte2(pending, searched, pending.len(), '\n', '\r')
+        while end < pending.len() {
+            add_line(mut session, mut doc, pending.view_range(start, end), file.folder, repos, options)
+            start = end + 1
+            end = std.bytes.find_byte2(pending, start, pending.len(), '\n', '\r')
+        }
+        pending.consume(start)
+        if count == 0 { break }
+    }
+    // The end of the file ends a line too.
+    add_line(mut session, mut doc, pending, file.folder, repos, options)
+    let prompts = std.mem.take(mut session.prompts)
+    if session.branch is .Some(name) {
+        for prompt in mut prompts { prompt.context.insert("branch", name.clone()) }
+    }
+    prompts
+}
+
+/// Adds what the record in `line` tells. `doc` is only there to be used again.
+priv fn add_line(mut session: Session, mut doc: std.json.Doc, line: [u8], folder: str, repos: Vec<str>, options: worklog.core.Sources.ScanOptions) {
+    if !may_matter(line, session.branch) { return }
+    let parsed = try doc.parse_bytes_into_with(line, std.json.ParseOptions { max_depth: std.u64.MAX })
+    if parsed.is_err() { return }
+    let record = doc.root()
+    let message = message_of(record)
+    if session.branch is .None { session.branch = branch_in(message) }
+    let prompt = prompt_of(record, message, folder, repos, options.matcher)
+    if move prompt is .Some(p) && p.at.ns >= options.zone.start_of(options.from).ns { session.prompts.push(move p) }
+}
+
+/// Whether the record in `line` can be a prompt or name the branch that is still missing. This is much
+/// cheaper than parsing it, and most of a file is neither. `\u00` can hide any of the words.
+priv fn may_matter(line: [u8], branch: Option<str>) -> bool {
+    has(line, b"\"user\"") || (branch is .None && has(line, BRANCH_LABEL)) || has(line, b"\\u00")
+}
+
+priv fn has(line: [u8], part: [u8]) -> bool {
+    std.bytes.find(line, 0, line.len(), part) < line.len()
+}
+
+/// The message in a record of any type, unless the program wrote it.
+priv fn message_of(record: std.json.DocNode) -> Option<Message> {
+    let content = record.get("message")?.get("content")?
+    let whole = text_of(content)
+    let message = if move whole is .Some(text) {
+        Message { text: text.value, typed: true }
+    } else {
+        let texts: Vec<str> = []
+        let has_text = false
+        let has_result = false
+        let blocks = content.elems()
+        while blocks.next(content) is .Some(block) {
+            let kind = string_in(block, "type") ?? ""
+            if kind == "tool_result" { has_result = true }
+            if kind != "text" { continue }
+            has_text = true
+            if string_in(block, "text") is .Some(text) { texts.push(text.clone()) }
+        }
+        Message { text: std.text.join(texts, "\n"), typed: has_text && !has_result }
+    }
+    if HARNESS_TAGS.any({ tag => message.text.starts_with(tag) }) { return .None }
+    .Some(message)
+}
+
+/// The word after the first `Current branch: ` that has one.
+priv fn branch_in(message: Option<Message>) -> Option<str> {
+    let text = message?.text
+    let bytes: [u8] = text
+    loop (from: u64 = 0) {
+        let .Some(label) = (try text.find_from(BRANCH_LABEL, from)).ok() else { return .None }
+        let start = label + BRANCH_LABEL.len()
+        let end = start
+        // Only ASCII white space ends a name.
+        while end < bytes.len() && !std.bytes.is_space(bytes[end]) { end += 1 }
+        if end > start { return .Some(text[start..end].clone()) }
+        continue(start)
+    }
+}
+
+/// The event for a record, if it is something that the user typed.
+priv fn prompt_of(record: std.json.DocNode, message: Option<Message>, folder: str, repos: Vec<str>, matcher: worklog.core.TicketMatcher) -> Option<worklog.core.RawEvent> {
+    if string_in(record, "type")? != "user" { return .None }
+    let time = string_in(record, "timestamp")?
+    let session = string_in(record, "sessionId")?
+    let uuid = string_in(record, "uuid")?
+    if record.get("isMeta") is .Some(meta) && meta.as_bool() == .Some(true) { return .None }
+    let .Some(typed) = message else { return .None }
+    if !typed.typed { return .None }
+    let at = (try worklog.core.parse_ts(time)).ok()?
+    let context: Map<str, str> = Map.new()
+    let mentions = matcher.find_all(typed.text)
+    if !mentions.is_empty() { context.insert("mentions", std.text.join(mentions, ",")) }
+    .Some(worklog.core.RawEvent {
+        external_id: "$session:$uuid",
+        at,
+        repo: .Some(repo_at(record.get("cwd")) ?? repo_from(folder, repos)),
+        kind: "prompt",
+        detail: worklog.core.excerpt(typed.text).clone(),
+        context,
+    })
+}
+
+/// The last name in the absolute path `cwd`. None when it isn't one, or has too many `..`.
+priv fn repo_at(cwd: Option<std.json.DocNode>) -> Option<str> {
+    let path = text_of(cwd?)?
+    // Neither a NUL nor half a surrogate pair can be in a path.
+    if path.mended || !path.value.starts_with("/") || path.value.contains("\0") { return .None }
+    let names = [name.clone() for name in path.value.split("/") if !name.is_empty()]
+    let ups = names.filter { name => name == ".." }
+    if ups.len() > names.len() / 2 { return .None }
+    (try std.path.file_name(std.path.normalize(path.value))).ok()
+}
+
+/// The repository that the folder of a session file stands for. Its name has `-` for `/` as well as for
+/// `-`, so only a known repository can be told apart. Otherwise it is what follows the last `-`.
+priv fn repo_from(folder: str, repos: Vec<str>) -> str {
+    let longest = ""
+    for repo in repos {
+        if repo.len() > longest.len() && folder.ends_with("-$repo") { longest = repo.clone() }
+    }
+    if !longest.is_empty() { return longest }
+    let parts = [part.clone() for part in folder.split("-") if !part.is_empty()]
+    if parts.is_empty() { folder.clone() } else { parts[parts.len() - 1].clone() }
+}
+
+/// The string at `key` in `node`. None when `node` is no object or holds something else there.
+priv fn string_in(node: std.json.DocNode, key: str) -> Option<str> {
+    .Some(text_of(node.get(key)?)?.value.clone())
+}
+
+/// The string `node`. Half a surrogate pair becomes `?`, which is how stored events have it.
+priv fn text_of(node: std.json.DocNode) -> Option<Text> {
+    let value = node.as_str()?
+    let raw = node.raw_bytes()
+    if !has(raw, b"\\ud") && !has(raw, b"\\uD") { return .Some(Text { value, mended: false }) }
+    let copy = std.bytes.Bytes.from_vec(raw.to_vec())
+    if !mend_surrogates(mut copy) { return .Some(Text { value, mended: false }) }
+    .Some(Text { value: (try std.json.decode_bytes<str>(copy)).ok()?, mended: true })
+}
+
+/// Replaces each escape in the JSON string `raw` that is half a surrogate pair by the escape for `?`, which
+/// is as long. Says whether there were any.
+priv fn mend_surrogates(mut raw: std.bytes.Bytes) -> bool {
+    let mended = false
+    let at: u64 = 0
+    while at < raw.len() {
+        if raw.byte(at) != '\\' {
+            at += 1
+            continue
+        }
+        let .Some(unit) = escaped_unit(raw, at) else {
+            at += 2
+            continue
+        }
+        let paired = unit >= 0xD800 && unit < 0xDC00
+            && ((escaped_unit(raw, at + 6) ?? 0) & 0xFC00) == 0xDC00
+        if !paired && (unit & 0xF800) == 0xD800 {
+            raw.copy_from_str(at + 2, "003f", 0, 4)
+            mended = true
+        }
+        at += if paired { 12 } else { 6 }
+    }
+    mended
+}
+
+/// The number in the escape `\u1234` at `at`, if there is one.
+priv fn escaped_unit(raw: [u8], at: u64) -> Option<u64> {
+    if at + 6 > raw.len() || raw[at] != '\\' || raw[at + 1] != 'u' { return .None }
+    let digits = at + 2
+    (try std.bytes.parse_u64(raw[..at + 6], 16, mut digits)).ok()
 }

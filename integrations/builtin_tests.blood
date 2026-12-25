@@ -59,3 +59,19 @@ test "scan runs the source with that name" {
         })
     }
 }
+
+test "claude gets the names of git's repositories" {
+    let git = GitConfig { roots: ["/code"], author: "Ada", max_depth: 3 }
+    let claude = ClaudeConfig { projects_dir: "/projects" }
+    let o = options("2026-05-01")?
+    provide { std.sys.MemFs, std.sys.Process.Test, worklog.core.Progress.Null } {
+        std.sys.Fs.make_dir_all("/code/tools/my-app/.git")?
+        put("/projects/-code-tools-my-app/s.jsonl", prompt("u1", "x"))?
+        provide { worklog.core.Sources.BuiltIn(.Some(git), .Some(claude.clone()), .None) } {
+            assert repos_of(worklog.core.Sources.scan("claude", o)?) == ["my-app"]
+        }
+        provide { worklog.core.Sources.BuiltIn(.None, .Some(claude), .None) } {
+            assert repos_of(worklog.core.Sources.scan("claude", o)?) == ["app"]
+        }
+    }
+}

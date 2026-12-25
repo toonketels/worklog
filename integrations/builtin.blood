@@ -1,7 +1,5 @@
 namespace worklog.integrations
 
-priv const CLAUDE: str = "claude"
-
 /// The sources worklog comes with. One whose settings are `.None` is listed, but can't be scanned.
 pub layer worklog.core.Sources.BuiltIn(git: Option<GitConfig>, claude: Option<ClaudeConfig>, zsh: Option<ZshConfig>): worklog.core.Sources
 needs { std.sys.Fs, std.sys.Process, worklog.core.Progress } {
@@ -43,7 +41,7 @@ needs { std.sys.Fs, std.sys.Process, worklog.core.Progress } {
     fn scan(name: str, options: worklog.core.Sources.ScanOptions) -> Vec<worklog.core.RawEvent>
     fails { worklog.core.Sources.Error } {
         if name == GIT && git is .Some(g) { return scan_git(g, options)? }
-        if name == CLAUDE && claude is .Some(_) { return [] }
+        if name == CLAUDE && claude is .Some(c) { return scan_claude(c, repo_names(git), options)? }
         if name == ZSH && zsh is .Some(z) { return scan_zsh(z, options)? }
         let known = name == GIT || name == CLAUDE || name == ZSH
         fail worklog.core.Sources.Error {
@@ -51,4 +49,10 @@ needs { std.sys.Fs, std.sys.Process, worklog.core.Progress } {
             message: if known { "$name is not configured" } else { "there is no source called $name" },
         }
     }
+}
+
+/// The names of the repositories below git's roots.
+priv fn repo_names(git: Option<GitConfig>) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(g) = git else { return [] }
+    [name for path in discover_repos(g.roots, g.max_depth) if (try std.path.file_name(path)).ok() is .Some(name)]
 }

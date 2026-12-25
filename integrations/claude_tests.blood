@@ -1,0 +1,349 @@
+namespace worklog.integrations
+
+priv const ONE_FILE: str = "/p/-w-alpha/s.jsonl"
+
+/// What a scan from 2026-05-01 in UTC finds in a session with this text, in the folder `-w-alpha`.
+priv fn scan_text(text: str) -> Vec<worklog.core.RawEvent>
+fails { std.sys.IoError, NotFound, std.Malformed, worklog.core.TicketMatcher.Error, worklog.core.Sources.Error } {
+    let o = options("2026-05-01")?
+    provide { std.sys.MemFs, worklog.core.Progress.Null } {
+        put(ONE_FILE, text)?
+        scan_claude(ClaudeConfig { projects_dir: "/p" }, [], o)?
+    }
+}
+
+/// `scan_text` for whole lines.
+priv fn scan_lines(lines: Vec<str>) -> Vec<worklog.core.RawEvent>
+fails { std.sys.IoError, NotFound, std.Malformed, worklog.core.TicketMatcher.Error, worklog.core.Sources.Error } {
+    scan_text("${std.text.join(lines, "\n")}\n")?
+}
+
+priv fn ids_of(events: Vec<worklog.core.RawEvent>) -> Vec<str> {
+    [e.external_id.clone() for e in events]
+}
+
+priv fn details_of(events: Vec<worklog.core.RawEvent>) -> Vec<str> {
+    [e.detail.clone() for e in events]
+}
+
+priv fn repos_of(events: Vec<worklog.core.RawEvent>) -> Vec<str> {
+    [e.repo.clone() ?? "none" for e in events]
+}
+
+/// A prompt whose `content` is this JSON, with `more` between its other fields.
+priv fn record(uuid: str, content: str, more: str) -> str {
+    let head = r#"{"type":"user","timestamp":"2026-05-04T09:00:00.000Z","sessionId":"s1""#
+    "$head,\"uuid\":\"$uuid\"$more,\"message\":{\"role\":\"user\",\"content\":$content}}"
+}
+
+/// A prompt with this text, which is put between quotes as it is.
+priv fn prompt(uuid: str, text: str) -> str {
+    record(uuid, "\"$text\"", "")
+}
+
+/// A prompt typed at `time`.
+priv fn prompt_at(uuid: str, time: str) -> str {
+    "{\"type\":\"user\",\"timestamp\":\"$time\",\"sessionId\":\"s1\",\"uuid\":\"$uuid\",\"message\":{\"content\":\"x\"}}"
+}
+
+/// A machine that fails with `kind` when the file or folder `path` is opened or listed.
+priv layer Closed(path: str, kind: std.sys.IoKind): std.sys.Fs needs { std.sys.Fs } {
+    fn open(p: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if p == path { fail std.sys.io(kind, p) }
+        std.sys.Fs.open(p, how)?
+    }
+    fn list(p: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if p == path { fail std.sys.io(kind, p) }
+        std.sys.Fs.list(p)?
+    }
+    ..
+}
+
+/// A machine on which reading beyond the first `limit` bytes of a file fails.
+priv layer BadSectors(limit: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at >= limit { fail std.sys.io(.Other(5), "") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "a prompt becomes an event" {
+    let found = scan_lines([
+        record("u1", r#""do PROJ-1 and ops_2, then PROJ-1""#, r#","cwd":"/w/my-app""#),
+        record("u2", r#"[{"type":"text","text":"first"},{"type":"image","text":"no"},{"type":"text","text":"PROJ-3"}]"#, ""),
+    ])?
+    assert found.len() == 2
+    let context: Map<str, str> = Map.new()
+    context.insert("mentions", "PROJ-1,OPS-2")
+    assert found[0] == worklog.core.RawEvent {
+        external_id: "s1:u1",
+        at: worklog.core.parse_ts("2026-05-04T09:00:00Z")?,
+        repo: .Some("my-app"),
+        kind: "prompt",
+        detail: "do PROJ-1 and ops_2, then PROJ-1",
+        context,
+    }
+    assert found[1].detail == "first\nPROJ-3"
+    assert found[1].repo == .Some("alpha")
+    assert (found[1].context.lookup("mentions") ?? "") == "PROJ-3"
+}
+
+test "only what a person typed counts" {
+    let wrong = r#","timestamp":"2026-05-04T09:00:00Z","sessionId":"s1","uuid":"u1","message":{"content":"x"}"#
+    assert scan_lines([
+        r#"{"type":"custom-title","sessionId":"s1","customTitle":"x"}"#,
+        "{\"type\":\"assistant\"$wrong}",
+        "{\"type\":\"system\"$wrong}",
+        "{\"type\":[\"user\"]$wrong}",
+        "{\"type\":\"user\",\"timestamp\":5,\"sessionId\":\"s1\",\"uuid\":\"u1\",\"message\":{\"content\":\"x\"}}",
+        r#"{"type":"user","sessionId":"s1","uuid":"u1","message":{"content":"x"}}"#,
+        r#"{"type":"user","timestamp":"2026-05-04T09:00:00Z","uuid":"u1","message":{"content":"x"}}"#,
+        r#"{"type":"user","timestamp":"2026-05-04T09:00:00Z","sessionId":"s1","message":{"content":"x"}}"#,
+        r#"{"type":"user","timestamp":"2026-05-04T09:00:00Z","sessionId":"s1","uuid":null,"message":{"content":"x"}}"#,
+        r#"{"type":"user","timestamp":"2026-05-04T09:00:00Z","sessionId":"s1","uuid":"u1","message":"x"}"#,
+        r#"{"type":"user","timestamp":"2026-05-04T09:00:00Z","sessionId":"s1","uuid":"u1"}"#,
+        r#"{"type":"user","timestamp":"soon","sessionId":"s1","uuid":"u1","message":{"content":"x"}}"#,
+        record("u1", "5", ""),
+        record("u1", "[]", ""),
+        record("u1", r#"["text"]"#, ""),
+        record("u1", r#"[{"type":"image"}]"#, ""),
+        record("u1", r#"[{"type":"tool_result","content":"x"}]"#, ""),
+        record("u1", r#"[{"type":"text","text":"x"},{"type":"tool_result","content":"x"}]"#, ""),
+        record("u1", r#""x""#, r#","isMeta":true"#),
+        "[${prompt("u1", "x")}]",
+        "{not json",
+        "",
+        "${prompt("u1", "x")} x",
+        "7",
+    ])? == []
+}
+
+test "odd records that still are prompts" {
+    let found = scan_lines([
+        record("u1", r#""""#, ""),
+        record("u2", r#"[{"type":"text"},{"type":"text","text":7},8]"#, ""),
+        record("u3", r#""x""#, r#","isMeta":"true""#),
+        record("u4", r#""x""#, r#","isMeta":1"#),
+        record("u5", r#""x""#, r#","isMeta":false"#),
+        " \t${prompt("u6", "x")}  ",
+    ])?
+    assert ids_of(found) == ["s1:u1", "s1:u2", "s1:u3", "s1:u4", "s1:u5", "s1:u6"]
+    assert details_of(found) == ["", "", "x", "x", "x", "x"]
+}
+
+test "the last of equal keys counts, however they are written" {
+    let found = scan_lines([
+        r#"{"type":"assistant","\u0074ype":"\u0075ser","timestamp":"soon","timestamp":"2026-05-04T09:00:00Z","sessionId":"s0","sessionId":"s1","uuid":"u1","message":{"content":"no"},"message":{"content":"no","content":"yes"}}"#,
+        record("u2", r#""x""#, r#","type":"assistant""#),
+    ])?
+    assert ids_of(found) == ["s1:u1"]
+    assert details_of(found) == ["yes"]
+}
+
+test "escapes are decoded" {
+    let found = scan_lines([
+        prompt("u1", r"a\n\t\/\\ \u00e9 \ud83d\udeb2"),
+        // Half a pair is stored as `?`, and stored events must not change.
+        prompt("u2", r"\ud83d x \udeb2\ud83d \uD83D\ud83d\udeb2 \\ud83d"),
+        prompt(r"u\udc00", "x"),
+        prompt("u4", r"bad \x escape"),
+        prompt("u5", r"bad \u12g4 escape"),
+    ])?
+    assert details_of(found) == ["a\n\t/\\ \u{e9} \u{1f6b2}", "? x ?? ?\u{1f6b2} \\ud83d", "x"]
+    assert ids_of(found) == ["s1:u1", "s1:u2", "s1:u?"]
+}
+
+test "the detail is cut, the mentions are not" {
+    let found = scan_lines([prompt("u1", "${std.text.repeat("\u{1f6b2}", 130)} PROJ-4")])?
+    assert found[0].detail == std.text.repeat("\u{1f6b2}", 120)
+    assert (found[0].context.lookup("mentions") ?? "") == "PROJ-4"
+}
+
+test "the first branch in a file goes for all its events" {
+    let found = scan_lines([
+        prompt("u1", "early"),
+        prompt("u2", "Current branch: "),
+        r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Current branch: \nCurrent branch: my-app\u00a0x y"}]}}"#,
+        prompt("u3", "Current branch: other"),
+    ])?
+    assert [e.context.lookup("branch") ?? "none" for e in found] == ["my-app\u{a0}x", "my-app\u{a0}x", "my-app\u{a0}x"]
+    // An escape can hide the words.
+    let hidden = scan_lines([r#"{"message":{"content":"Current\u0020branch: my-app"}}"#, prompt("u1", "x")])?
+    assert (hidden[0].context.lookup("branch") ?? "none") == "my-app"
+}
+
+test "a branch counts in records that are no prompts, but not outside their text" {
+    let found = scan_lines([
+        r#"{"note":"Current branch: a","message":{"note":"Current branch: b","content":[{"type":"tool_result","content":"Current branch: c"}]}}"#,
+        record("u1", r#""Current branch: my-app""#, r#","isMeta":true"#),
+        prompt("u2", "x"),
+    ])?
+    assert ids_of(found) == ["s1:u2"]
+    assert (found[0].context.lookup("branch") ?? "none") == "my-app"
+}
+
+test "text the program put in is no prompt and names no branch" {
+    let tags: Vec<str> = [
+        "task-notification",
+        "command-message",
+        "command-name",
+        "local-command-caveat",
+        "local-command-stdout",
+        "system-reminder",
+    ]
+    let lines = [prompt("u1", "<$tag>Current branch: wrong") for tag in tags]
+    lines.push(record("u2", r#"[{"type":"text","text":"<system-reminder>"},{"type":"text","text":"Current branch: wrong"}]"#, ""))
+    lines.push(prompt("u3", "why <task-notification> for PROJ-5"))
+    lines.push(prompt("u4", " <command-name>"))
+    let found = scan_lines(lines)?
+    assert ids_of(found) == ["s1:u3", "s1:u4"]
+    assert found[0].context.lookup("branch") is .None
+    assert (found[0].context.lookup("mentions") ?? "") == "PROJ-5"
+}
+
+test "the repo is the last name in cwd, if it is an absolute path" {
+    let cwds: Vec<str> = [
+        r#""/w/my-app/""#, r#""/w//my-app/./x/..""#, r#""/../my-app""#,
+        // Without a usable name the folder of the session counts.
+        r#""my-app""#, r#""""#, r#""/""#, r#""/w/..""#, r#""/../../my-app""#, r#""/w/a\u0000b""#, r#""/w/\ud83d""#, "7", "null",
+    ]
+    let found = scan_lines([record("u1", r#""x""#, ",\"cwd\":$cwd") for cwd in cwds])?
+    assert repos_of(found) == [
+        "my-app", "my-app", "my-app",
+        "alpha", "alpha", "alpha", "alpha", "alpha", "alpha", "alpha", "alpha", "alpha",
+    ]
+}
+
+test "without cwd the longest known repo that ends the folder's name counts" {
+    let o = options("2026-05-01")?
+    provide { std.sys.MemFs, worklog.core.Progress.Null } {
+        for folder in ["---", "-w-my-app", "plain"] {
+            put("/p/$folder/s.jsonl", prompt("u1", "x"))?
+        }
+        let c = ClaudeConfig { projects_dir: "/p" }
+        assert repos_of(scan_claude(c, ["app", "my-app", "y-app", "plain"], o)?) == ["---", "my-app", "plain"]
+        assert repos_of(scan_claude(c, [], o)?) == ["---", "app", "plain"]
+    }
+}
+
+test "lines end at any line break, and a cut last line is skipped" {
+    let a = prompt("u1", "x")
+    let b = prompt("u2", "y")
+    assert ids_of(scan_text("$a\r\n$b\r\n")?) == ["s1:u1", "s1:u2"]
+    assert ids_of(scan_text("$a\r$b")?) == ["s1:u1", "s1:u2"]
+    assert ids_of(scan_text("$a\n${b[0..b.len() - 1]}")?) == ["s1:u1"]
+    assert scan_text("")? == []
+}
+
+test "lines longer than one read" {
+    let long = std.text.repeat("x", 3 * READ_SIZE)
+    let found = scan_lines([prompt("u1", "a"), prompt("u2", "$long PROJ-6"), prompt("u3", "b")])?
+    assert ids_of(found) == ["s1:u1", "s1:u2", "s1:u3"]
+    assert (found[1].context.lookup("mentions") ?? "") == "PROJ-6"
+}
+
+test "deeply nested values" {
+    let deep = "${std.text.repeat("[", 5000)}${std.text.repeat("]", 5000)}"
+    assert ids_of(scan_lines([record("u1", r#""x""#, ",\"more\":$deep")])?) == ["s1:u1"]
+}
+
+test "events from the start of the first day count" {
+    // 2026-05-04 starts at 22:00 the day before in Berlin.
+    let text = std.text.join([
+        "{\"message\":{\"content\":\"Current branch: my-app\"}}",
+        prompt_at("u1", "2026-05-03T21:59:59.999Z"),
+        prompt_at("u2", "2026-05-04T00:00:00+02:00"),
+        prompt_at("u3", "2026-05-03T22:00:00.001Z"),
+    ], "\n")
+    provide { std.sys.SystemFs } {
+        let o = options_in(time.load_system("Europe/Berlin")?, "2026-05-04")?
+        provide { std.sys.MemFs, worklog.core.Progress.Null } {
+            put(ONE_FILE, text)?
+            let found = scan_claude(ClaudeConfig { projects_dir: "/p" }, [], o)?
+            assert ids_of(found) == ["s1:u2", "s1:u3"]
+            assert (found[0].context.lookup("branch") ?? "none") == "my-app"
+        }
+    }
+}
+
+test "session files directly in a project folder are read in path order" {
+    let o = options("2026-05-01")?
+    provide { std.sys.MemFs, LogProgress("/log") } {
+        for path in ["-w-b/2.jsonl", "-w-b/1.jsonl", "-w-a/z.jsonl", ".hid/.jsonl", "-w-a/x.json", "-w-a/xjsonl", "-w-a/deeper/x.jsonl", "x.jsonl"] {
+            put("/p/$path", prompt(path, "x"))?
+        }
+        let found = scan_claude(ClaudeConfig { projects_dir: "/p" }, [], o)?
+        assert ids_of(found) == ["s1:-w-a/z.jsonl", "s1:-w-b/1.jsonl", "s1:-w-b/2.jsonl", "s1:.hid/.jsonl"]
+        assert std.sys.Fs.read_text("/log")? == "claude 1/4\nclaude 2/4\nclaude 3/4\nclaude 4/4\nclaude finished\n"
+    }
+}
+
+test "links to folders and files are followed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.with_prefix("worklog")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path().clone()
+        put("$base/elsewhere/real.jsonl", prompt("u1", "x"))?
+        std.sys.Fs.make_dir_all("$base/p/-w-alpha")?
+        std.sys.Fs.make_dir_all("$base/p/-w-alpha/folder.jsonl")?
+        std.sys.Fs.symlink("$base/elsewhere", "$base/p/-w-link")?
+        std.sys.Fs.symlink("$base/elsewhere/real.jsonl", "$base/p/-w-alpha/one.jsonl")?
+        std.sys.Fs.symlink("/none", "$base/p/-w-alpha/gone.jsonl")?
+        std.sys.Fs.symlink("/none", "$base/p/gone")?
+        let o = options("2026-05-01")?
+        provide { worklog.core.Progress.Null } {
+            assert repos_of(scan_claude(ClaudeConfig { projects_dir: "$base/p" }, [], o)?) == ["alpha", "link"]
+        }
+    }
+}
+
+test "without a projects folder there are no events" {
+    let o = options("2026-05-01")?
+    provide { std.sys.MemFs, LogProgress("/log") } {
+        put("/file", "x")?
+        assert scan_claude(ClaudeConfig { projects_dir: "/none/p" }, [], o)? == []
+        assert scan_claude(ClaudeConfig { projects_dir: "/file/p" }, [], o)? == []
+        assert std.sys.Fs.read_text("/log")? == "claude finished\nclaude finished\n"
+    }
+}
+
+test "a projects folder that can't be listed is an error" {
+    let o = options("2026-05-01")?
+    provide { std.sys.MemFs, LogProgress("/log"), Closed("/p", .Denied) } {
+        put(ONE_FILE, prompt("u1", "x"))?
+        assert (try scan_claude(ClaudeConfig { projects_dir: "/p" }, [], o)).err() == .Some(worklog.core.Sources.Error {
+            source: "claude",
+            message: "can't read /p: ${std.sys.IoKind.Denied.message()}",
+        })
+        assert (try scan_claude(ClaudeConfig { projects_dir: ONE_FILE }, [], o)).err() == .Some(worklog.core.Sources.Error {
+            source: "claude",
+            message: "can't read $ONE_FILE: ${std.sys.IoKind.NotDir.message()}",
+        })
+        assert std.sys.Fs.read_text("/log")? == "claude finished\nclaude finished\n"
+    }
+}
+
+test "a file or folder that can't be opened is skipped" {
+    let o = options("2026-05-01")?
+    // `.NotFound` is what a file gives that was deleted after its folder was listed.
+    for closed in ["/p/-w-a", "/p/-w-a/1.jsonl"] {
+        for kind in [std.sys.IoKind.Denied, std.sys.IoKind.NotFound] {
+            provide { std.sys.MemFs, LogProgress("/log"), Closed(closed, kind) } {
+                put("/p/-w-a/1.jsonl", prompt("u1", "x"))?
+                put("/p/-w-b/2.jsonl", prompt("u2", "x"))?
+                assert ids_of(scan_claude(ClaudeConfig { projects_dir: "/p" }, [], o)?) == ["s1:u2"]
+                assert std.sys.Fs.read_text("/log")?.ends_with("/2\nclaude finished\n") == closed.ends_with("1.jsonl")
+            }
+        }
+    }
+}
+
+test "a file that can't be read to its end is skipped" {
+    let o = options("2026-05-01")?
+    provide { std.sys.MemFs, worklog.core.Progress.Null, BadSectors(READ_SIZE) } {
+        put("/p/-w-a/1.jsonl", "${prompt("u1", "x")}\n${std.text.repeat(" ", READ_SIZE)}")?
+        put("/p/-w-b/2.jsonl", prompt("u2", "x"))?
+        assert ids_of(scan_claude(ClaudeConfig { projects_dir: "/p" }, [], o)?) == ["s1:u2"]
+    }
+}
