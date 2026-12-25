@@ -1,0 +1,12 @@
+namespace worklog.cli
+
+test "AGENTS.md is what `worklog help agents` prints" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("AGENTS.md") ?? ""
+        let is_current = text == worklog.core.plain(help_topic("agents", parser()) ?? [])
+        if !is_current {
+            std.test.fail_msg("AGENTS.md is out of date. Run: blood build -o ./worklog && ./worklog help agents > AGENTS.md")
+        }
+        assert is_current
+    }
+}
