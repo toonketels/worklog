@@ -210,6 +210,14 @@ pub struct Sources.ScanOptions {
     pub matcher: TicketMatcher
 }
 
+/// What a scan found.
+@derive(Eq, Show)
+pub struct Sources.Found {
+    pub events: Vec<RawEvent>
+    /// The paths of the parts that couldn't be read, for a warning. A source may leave out what isn't worth one.
+    pub skipped: Vec<str>
+}
+
 /// Why a source can't be read, in words for the user. It never quotes what the source holds.
 @derive(Eq, Show)
 pub struct Sources.Error {
@@ -223,7 +231,7 @@ pub shareable service Sources {
     /// Every known source, enabled or not, in the order their results are saved.
     fn list() -> Vec<Sources.Info>;
     /// The events of the source called `name`. Fails when it is unknown or isn't configured.
-    fn scan(name: str, options: Sources.ScanOptions) -> Vec<RawEvent> fails { Sources.Error };
+    fn scan(name: str, options: Sources.ScanOptions) -> Sources.Found fails { Sources.Error };
 }
 
 /// A ticket as the tracker describes it.

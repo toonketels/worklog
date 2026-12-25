@@ -43,11 +43,14 @@ priv fn store_message(e: worklog.store.Error) -> str {
     }
 }
 
-/// How many events a scan of a source found, stored before or not.
+/// What came of a scan of a source.
 @derive(Eq, Show)
 pub struct SourceCount {
     pub name: str
+    /// How many events it found, stored before or not.
     pub scanned: u64
+    /// The paths of the parts that couldn't be read.
+    pub skipped: Vec<str>
 }
 
 /// The source that has settings of its own to check.
@@ -84,12 +87,15 @@ needs { worklog.core.Sources, worklog.core.Progress, sql.Db, std.sys.Fs } fails 
     let matcher = matcher_for(c)?
     let options = worklog.core.Sources.ScanOptions { from, zone: zone_for(c)?, matcher }
     // Scans can be slow, so they all end before the transaction locks the database.
+    let counts: Vec<SourceCount> = []
     let found: Vec<Vec<worklog.core.RawEvent>> = []
     for source in sources {
-        found.push(worklog.core.Sources.scan(source.name, options) catch { e => fail .Source(e) })
+        let scan = worklog.core.Sources.scan(source.name, options) catch { e => fail .Source(e) }
+        counts.push(SourceCount { name: source.name.clone(), scanned: scan.events.len(), skipped: scan.skipped.clone() })
+        found.push(move scan.events)
     }
     save_events(sources, found, options.matcher) catch { e => fail .Store(worklog.store.Error.of(e)) }
-    [SourceCount { name: sources[i].name.clone(), scanned: found[i].len() } for i in 0..sources.len()]
+    counts
 }
 
 /// The sources to read, after a check of their settings.

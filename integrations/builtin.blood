@@ -38,17 +38,21 @@ needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, worklog.core.Progress } {
         ]
     }
 
-    fn scan(name: str, options: worklog.core.Sources.ScanOptions) -> Vec<worklog.core.RawEvent>
+    fn scan(name: str, options: worklog.core.Sources.ScanOptions) -> worklog.core.Sources.Found
     fails { worklog.core.Sources.Error } {
         if name == GIT && git is .Some(g) { return scan_git(g, options)? }
-        if name == CLAUDE && claude is .Some(c) { return scan_claude(c, repo_names(git), options)? }
-        if name == ZSH && zsh is .Some(z) { return scan_zsh(z, options)? }
+        if name == CLAUDE && claude is .Some(c) { return found(scan_claude(c, repo_names(git), options)?) }
+        if name == ZSH && zsh is .Some(z) { return found(scan_zsh(z, options)?) }
         let known = name == GIT || name == CLAUDE || name == ZSH
         fail worklog.core.Sources.Error {
             source: name.clone(),
             message: if known { "$name is not configured" } else { "there is no source called $name" },
         }
     }
+}
+
+priv fn found(move events: Vec<worklog.core.RawEvent>) -> worklog.core.Sources.Found {
+    worklog.core.Sources.Found { events, skipped: [] }
 }
 
 /// The names of the repositories below git's roots.

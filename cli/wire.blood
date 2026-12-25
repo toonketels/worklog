@@ -24,7 +24,8 @@ needs {
 } {
     if args.len() == 0 { return status_of(try help([], look_for(.Auto))) }
     let parsed = try { cli.parse_versioned_bytes<Args>(PROGRAM, VERSION, args)? } catch { u => return cli.report(u) }
-    status_of(try execute(parsed))
+    // Also for `init`, which asks git for a name.
+    provide { worklog.integrations.FolderGit(worklog.integrations.git_environment()) } { status_of(try execute(parsed)) }
 }
 
 /// Tells why a command failed and returns the exit status.

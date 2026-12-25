@@ -13,11 +13,41 @@ pub struct GitConfig {
 
 priv const GIT: str = "git"
 
+/// The variables that choose a repository, or a part of one, whatever folder git runs in. Git sets them for its hooks.
+priv const REPOSITORY_VARIABLES: [str; 12] = [
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE",
+    "GIT_REPLACE_REF_BASE",
+]
+
 /// How many times git runs at once.
 priv const AT_ONCE: u64 = 4
 
-/// The author's commits on every branch of every repository, repository by repository in path order.
-pub fn scan_git(g: GitConfig, options: worklog.core.Sources.ScanOptions) -> Vec<worklog.core.RawEvent>
+/// The environment for `FolderGit`: that of this program without the variables that choose a repository.
+pub fn git_environment() -> Vec<str> needs { std.sys.Env } {
+    let kept: Vec<str> = []
+    for entry in std.sys.Env.vars_bytes() {
+        let name = std.text.from_utf8_lossy(entry.key)
+        if !REPOSITORY_VARIABLES.any({ v => v == name }) { kept.push("$name=${std.text.from_utf8_lossy(entry.value)}") }
+    }
+    kept
+}
+
+/// Runs git with `env`, so that it reads the repository of the folder it runs in. Other programs keep the environment
+/// they have.
+pub layer FolderGit(env: Vec<str>): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program != GIT || cmd.env.is_some() { return std.sys.Process.run_status(cmd)? }
+        let own = cmd.clone()
+        own.env = .Some(env.clone())
+        std.sys.Process.run_status(own)?
+    }
+    ..
+}
+
+/// The author's commits on every branch of every repository, repository by repository in path order. Folders in which
+/// git fails are skipped.
+pub fn scan_git(g: GitConfig, options: worklog.core.Sources.ScanOptions) -> worklog.core.Sources.Found
 needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, worklog.core.Progress } fails { worklog.core.Sources.Error } {
     defer worklog.core.Progress.finish(GIT)
     let since = options.zone.since_text(options.from)
@@ -40,10 +70,14 @@ needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, worklog.core.Progress } fa
         for i in alike[n] { log_of[i] = n }
     }
     let read = logs?
-    let found: Vec<worklog.core.RawEvent> = []
+    let found = worklog.core.Sources.Found { events: [], skipped: [] }
     for i in 0..repos.len() {
+        let .Some(commits) = read[log_of[i]] else {
+            found.skipped.push(repos[i].clone())
+            continue
+        }
         let repo = (try std.path.file_name(repos[i])).ok()
-        for commit in read[log_of[i]] { found.push(worklog.core.RawEvent { repo: repo.clone(), ..commit.clone() }) }
+        for commit in commits { found.events.push(worklog.core.RawEvent { repo: repo.clone(), ..commit.clone() }) }
     }
     found
 }
@@ -122,28 +156,33 @@ priv fn add_repos(folder: str, depth: u64, mut found: Vec<str>) needs { std.sys.
     }
 }
 
-/// The commits of `author` in one repository since `since`. None when git fails there.
-priv fn commits_in(repo: str, author: str, since: str) -> Vec<worklog.core.RawEvent>
-needs { std.sys.Process } fails { worklog.core.Sources.Error } {
+/// The commits of `author` in one repository since `since`. `.None` when git fails there.
+priv fn commits_in(repo: str, author: str, since: str) -> Option<Vec<worklog.core.RawEvent>>
+needs { std.sys.Fs, std.sys.Process } fails { worklog.core.Sources.Error } {
     let format = "--format=%H%x1f%aI%x1f%s"
     let output = run_git(repo, ["log", "--all", "--author=$author", "--since=$since", format])?
-    if !(output.status is .Code(0)) { return [] }
+    if !(output.status is .Code(0)) { return .None }
     let commits: Vec<worklog.core.RawEvent> = []
     for line in lines_of(output.stdout) {
         if commit_of(line, repo) is .Some(commit) { commits.push(commit.clone()) }
     }
-    commits
+    .Some(commits)
 }
 
 priv fn run_git(repo: str, args: Vec<str>) -> std.sys.Output
-needs { std.sys.Process } fails { worklog.core.Sources.Error } {
-    let cmd = std.sys.command("git")
+needs { std.sys.Fs, std.sys.Process } fails { worklog.core.Sources.Error } {
+    let cmd = std.sys.command(GIT)
     cmd.args = args.clone()
     cmd.cwd = repo.clone()
     std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { kind, .. } => fail worklog.core.Sources.Error {
             source: GIT.clone(),
-            message: "can't run git: ${kind.message()}; is it installed?",
+            // A folder that is gone gives `.NotFound` too.
+            message: if kind is .NotFound && (std.sys.Fs.exists(repo) ?? true) {
+                "can't run git: ${kind.message()}; is it installed?"
+            } else {
+                "can't run git in $repo: ${kind.message()}"
+            },
         },
     }
 }

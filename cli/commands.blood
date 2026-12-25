@@ -281,7 +281,9 @@ needs {
         r
     }
     std.sync.WaitFlag.close(move done)
-    say(scanned_text(out?))?
+    let scanned = out?
+    warn_skipped(scanned)
+    say(scanned_text(scanned))?
 }
 
 /// Applies the rules and says how many decisions they made.
@@ -319,12 +321,22 @@ needs {
     }
     std.sync.WaitFlag.close(move done)
     let (scanned, attributed) = out?
+    warn_skipped(scanned)
     say("${scanned_text(scanned)}${attributed_text(attributed)}")?
 }
 
 priv fn warn_missing(sources: Vec<worklog.core.Sources.Info>) needs { std.sys.Fs, std.sys.Stdio } {
     for (source, path) in missing_paths(sources) {
         std.sys.Stdio.eprintln(worklog.core.one_line("warning: $source path missing: $path"))
+    }
+}
+
+/// One line for each source, because a folder full of broken repositories would bury the rest.
+priv fn warn_skipped(counts: Vec<SourceCount>) needs { std.sys.Stdio } {
+    for count in counts {
+        if count.skipped.is_empty() { continue }
+        let text = "warning: ${count.name} folders skipped because they can't be read: ${count.skipped.len()}, the first is ${count.skipped[0]}"
+        std.sys.Stdio.eprintln(worklog.core.one_line(text))
     }
 }
 

@@ -47,8 +47,8 @@ test "scan runs the source with that name" {
         put("/code/alpha/.git", "a\u{1f}2026-05-02T10:00:00Z\u{1f}x\n")?
         std.sys.write_text("/history", ": 1780000000:0;x\n")?
         let o = options("2026-05-01")?
-        assert [e.kind.clone() for e in worklog.core.Sources.scan("git", o)?] == ["commit"]
-        assert [e.kind.clone() for e in worklog.core.Sources.scan("zsh", o)?] == ["command"]
+        assert [e.kind.clone() for e in worklog.core.Sources.scan("git", o)?.events] == ["commit"]
+        assert [e.kind.clone() for e in worklog.core.Sources.scan("zsh", o)?.events] == ["command"]
         assert (try worklog.core.Sources.scan("claude", o)).err() == .Some(worklog.core.Sources.Error {
             source: "claude",
             message: "claude is not configured",
@@ -68,10 +68,10 @@ test "claude gets the names of git's repositories" {
         std.sys.Fs.make_dir_all("/code/tools/my-app/.git")?
         put("/projects/-code-tools-my-app/s.jsonl", prompt("u1", "x"))?
         provide { std.tasks.Tasks.Deterministic, worklog.core.Sources.BuiltIn(.Some(git), .Some(claude.clone()), .None) } {
-            assert repos_of(worklog.core.Sources.scan("claude", o)?) == ["my-app"]
+            assert repos_of(worklog.core.Sources.scan("claude", o)?.events) == ["my-app"]
         }
         provide { std.tasks.Tasks.Deterministic, worklog.core.Sources.BuiltIn(.None, .Some(claude), .None) } {
-            assert repos_of(worklog.core.Sources.scan("claude", o)?) == ["app"]
+            assert repos_of(worklog.core.Sources.scan("claude", o)?.events) == ["app"]
         }
     }
 }

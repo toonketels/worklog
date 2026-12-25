@@ -27,11 +27,11 @@ priv layer FakeGit: std.sys.Process needs { std.sys.Process, std.sys.Fs } {
     ..
 }
 
-/// A machine without git. It notes each attempt to run it in `/calls`.
-priv layer NoGit: std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+/// A machine that can't start git, because of `kind`. It notes each attempt in `/calls`.
+priv layer NoGit(kind: std.sys.IoKind): std.sys.Process needs { std.sys.Process, std.sys.Fs } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         append_line("/calls", cmd.cwd)
-        fail std.sys.io(.NotFound, cmd.program)
+        fail std.sys.io(kind, cmd.program)
     }
     ..
 }
@@ -98,7 +98,7 @@ test "commits of the author become events" {
             commit(alpha, "2026-05-05T10:00:00Z", "on another branch")?
             git(alpha, "2026-05-05T10:00:00Z", ["checkout", "-q", "main"])?
 
-            let found = scan_git(config(t.path()), options("2026-05-01")?)?
+            let found = scan_git(config(t.path()), options("2026-05-01")?)?.events
             found.sort_by { a, b => a.at.cmp(b.at) }
             assert [e.detail.clone() for e in found] == ["PROJ-1: first", "plain second", "", "on another branch"]
             let first = found[0].clone()
@@ -111,9 +111,9 @@ test "commits of the author become events" {
                 detail: "PROJ-1: first",
                 context: Map.new(),
             }
-            assert scan_git(config(t.path()), options("2026-05-05")?)?.len() == 1
+            assert scan_git(config(t.path()), options("2026-05-05")?)?.events.len() == 1
             let nobody = GitConfig { author: "Nobody", ..config(t.path()) }
-            assert scan_git(nobody, options("2026-05-01")?)? == []
+            assert scan_git(nobody, options("2026-05-01")?)? == worklog.core.Sources.Found { events: [], skipped: [] }
         }
     }
 }
@@ -130,7 +130,7 @@ test "a subject that is not UTF-8 gets replacement characters" {
             // With an encoding it doesn't know, git keeps and prints the bytes as they are.
             let raw: Vec<str> = ["-c", "i18n.commitEncoding=none", "commit", "-q", "--allow-empty", "-F", "../message"]
             git(alpha, "2026-05-02T10:00:00Z", raw)?
-            let found = scan_git(config(t.path()), options("2026-05-01")?)?
+            let found = scan_git(config(t.path()), options("2026-05-01")?)?.events
             assert [e.detail.clone() for e in found] == ["caf\u{fffd} \u{fffd} x"]
         }
     }
@@ -148,7 +148,7 @@ test "the same commit in two checkouts has one id" {
             // A linked worktree has a file called .git.
             git(t.join("alpha")?, "2026-05-02T10:00:00Z", ["worktree", "add", "-q", "../proj_7", "-b", "proj_7"])?
             assert std.sys.Fs.stat(t.join("proj_7/.git")?)?.kind is .File
-            let found = scan_git(config(t.path()), options("2026-05-01")?)?
+            let found = scan_git(config(t.path()), options("2026-05-01")?)?.events
             assert [e.repo.clone() ?? "" for e in found] == ["alpha", "my-app", "proj_7"]
             assert found[1].external_id == found[0].external_id
             assert found[2].external_id == found[0].external_id
@@ -228,11 +228,14 @@ test "folders of one repository give the events that reading each of them gives"
             // A pattern of which the meaning depends on a setting.
             for author in ["Ada", "A.a", "Someone"] {
                 let g = GitConfig { author: author.clone(), ..config(t.path()) }
-                let expected: Vec<worklog.core.RawEvent> = []
+                let expected = worklog.core.Sources.Found { events: [], skipped: [] }
                 for repo in discover_repos(g.roots, g.max_depth) {
-                    expected.append_move(commits_in(repo, author, "2026-05-01T00:00+00:00")?)
+                    let commits = commits_in(repo, author, "2026-05-01T00:00+00:00")?
+                    if commits is .None { expected.skipped.push(repo.clone()) }
+                    expected.events.append_move(commits ?? [])
                 }
-                assert expected.len() > 0
+                assert expected.events.len() > 0
+                assert [std.path.file_name(path)? for path in expected.skipped] == ["a_bad", "broken", "left_1", "left_2"]
                 assert scan_git(g, options("2026-05-01")?)? == expected
             }
         }
@@ -274,7 +277,7 @@ test "git runs once in each repository, in path order" {
         put("/code/my-app/.git", "b\u{1f}2026-05-02T12:00:00+02:00\u{1f}two\n")?
         put("/code/alpha/.git", "a\u{1f}2026-05-02T10:00:00Z\u{1f}one\n")?
         let o = options_in(time.TimeZone.fixed(7200, "X"), "2026-05-01")?
-        let found = scan_git(config("/code"), o)?
+        let found = scan_git(config("/code"), o)?.events
         assert [e.external_id.clone() for e in found] == ["a", "b"]
         let args = "git log --all --author=Ada --since=2026-05-01T00:00+02:00 --format=%H%x1f%aI%x1f%s"
         assert std.sys.Fs.read_text("/calls")? == "/code/alpha: $args\n/code/my-app: $args\n"
@@ -289,25 +292,26 @@ test "only lines with an id, a time and at most one subject are commits" {
             "/code/alpha/.git",
             "a$at\nb$at\u{1f}\nc$at\u{1f}x\u{1f}y\nd\n\ne\u{1f}yesterday\u{1f}x\nf$at\u{1f}x\u{1f}\ng$at\u{1f}cut\rhere\nh$at\u{1f}x\r\ni$at\u{1f}last",
         )?
-        let found = scan_git(config("/code"), options("2026-05-01")?)?
+        let found = scan_git(config("/code"), options("2026-05-01")?)?.events
         assert ["${e.external_id}=${e.detail}" for e in found] == ["a=", "b=", "f=x", "g=cut", "h=x", "i=last"]
     }
 }
 
-test "a repository where git fails has no events" {
+test "a repository where git fails has no events and is named" {
     provide { std.sys.MemFs, std.sys.Process.Test, FakeGit, LogProgress("/log"), std.tasks.Tasks.Deterministic } {
         put("/code/alpha/.git", "broken")?
         put("/code/my-app/.git", "b\u{1f}2026-05-02T12:00:00Z\u{1f}x\n")?
         let found = scan_git(config("/code"), options("2026-05-01")?)?
-        assert [e.external_id.clone() for e in found] == ["b"]
+        assert [e.external_id.clone() for e in found.events] == ["b"]
+        assert found.skipped == ["/code/alpha"]
         assert std.sys.Fs.read_text("/log")? == "git 0/2\ngit 1/2\ngit 2/2\ngit finished\n"
     }
 }
 
 test "without git the scan fails" {
-    provide { std.sys.MemFs, std.sys.Process.Test, NoGit, LogProgress("/log"), std.tasks.Tasks.Deterministic } {
+    provide { std.sys.MemFs, std.sys.Process.Test, NoGit(.NotFound), LogProgress("/log"), std.tasks.Tasks.Deterministic } {
         // Nothing to run it for.
-        assert scan_git(config("/code"), options("2026-05-01")?)? == []
+        assert scan_git(config("/code"), options("2026-05-01")?)?.events == []
         for name in ["alpha", "my-app", "other"] { put("/code/$name/.git", "")? }
         let failure = (try scan_git(config("/code"), options("2026-05-01")?)).err()
         assert failure == .Some(worklog.core.Sources.Error {
@@ -316,6 +320,47 @@ test "without git the scan fails" {
         })
         assert std.sys.Fs.read_text("/calls")? == "/code/alpha\n"
         assert std.sys.Fs.read_text("/log")? == "git 0/0\ngit finished\ngit 0/3\ngit finished\n"
+    }
+}
+
+test "git that is there but can't run names the folder and the reason" {
+    provide { std.sys.MemFs, std.sys.Process.Test, NoGit(.Denied), worklog.core.Progress.Null, std.tasks.Tasks.Deterministic } {
+        put("/code/alpha/.git", "")?
+        assert (try scan_git(config("/code"), options("2026-05-01")?)).err() == .Some(worklog.core.Sources.Error {
+            source: "git",
+            message: "can't run git in /code/alpha: ${std.sys.IoKind.Denied.message()}",
+        })
+    }
+    // A folder that is gone gives the same reason as a program that is.
+    provide { std.sys.MemFs, std.sys.Process.Test, NoGit(.NotFound) } {
+        assert (try commits_in("/code/gone", "Ada", "2026-05-01T00:00Z")).err() == .Some(worklog.core.Sources.Error {
+            source: "git",
+            message: "can't run git in /code/gone: ${std.sys.IoKind.NotFound.message()}",
+        })
+    }
+}
+
+/// Notes the environment that a program is given in `/env`.
+priv layer NoteEnvironment: std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        append_line("/env", "${cmd.program}: ${std.text.join(cmd.env ?? ["inherited"], " ")}")
+        std.sys.Output { status: .Code(0), stdout: "", stderr: "" }
+    }
+    ..
+}
+
+test "only git loses the variables that choose a repository, and only those" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, NoteEnvironment } {
+        for name in REPOSITORY_VARIABLES { std.sys.Env.Test.set(name, "x") }
+        for name in ["GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "PATH"] { std.sys.Env.Test.set(name, "a=b") }
+        let env = git_environment()
+        env.sort()
+        assert env == ["GIT_CONFIG_COUNT=a=b", "GIT_CONFIG_GLOBAL=a=b", "PATH=a=b"]
+        provide { FolderGit(["A=1", "B=2"]) } {
+            let _ = run_git("/code", ["log"])?
+            let _ = std.sys.Process.run_status(std.sys.command("get-token"))?
+        }
+        assert std.sys.Fs.read_text("/env")? == "git: A=1 B=2\nget-token: inherited\n"
     }
 }
 

@@ -93,7 +93,7 @@ pub fn commands() -> Vec<CommandDoc> {
         },
         CommandDoc {
             name: "ingest",
-            description: "Reads your git commits, your Claude Code prompts and your zsh history, and stores them as events. Only sources in the config are read. A path that doesn't exist gives a warning. When a whole source can't be read, nothing is stored. Single repositories, folders and session files that can't be read are skipped. Shell commands count only when zsh saves their times (`setopt extended_history`). Move an old history without times away before you turn that on: zsh would give all its commands the current time.",
+            description: "Reads your git commits, your Claude Code prompts and your zsh history, and stores them as events. Only sources in the config are read. A path that doesn't exist gives a warning. When a whole source can't be read, nothing is stored. Single folders and session files that can't be read are skipped, and repositories in which git fails are skipped with a warning. Shell commands count only when zsh saves their times (`setopt extended_history`). Move an old history without times away before you turn that on: zsh would give all its commands the current time.",
             examples: ["worklog ingest", "worklog ingest --source zsh --from 2026-05-04"],
             effects: [.AppendEvidence],
             modes: [

@@ -331,6 +331,75 @@ test "git settings are checked before a scan" {
     }
 }
 
+/// Programs that aren't given an environment get `env`.
+priv layer Inheriting(env: Vec<str>): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let own = cmd.clone()
+        if own.env is .None { own.env = .Some(env.clone()) }
+        std.sys.Process.run_status(own)?
+    }
+    ..
+}
+
+test "in a git hook every repository is still read as itself" {
+    let path = provide { std.sys.SystemEnv } { std.sys.Env.var("PATH") ?? "" }
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Capture, std.os.Libc,
+        std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let t = std.r#test.TempDir.with_prefix("program")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let folder = t.path().clone()
+        provide { AdaGit(path.clone()) } {
+            for (name, subject) in [("alpha", "PROJ-1: x"), ("my-app", "PROJ-2: y")] {
+                let repo = "$folder/code/$name"
+                std.sys.Fs.make_dir_all(repo)?
+                git(repo, "2026-05-04T09:00:00Z", ["init", "-q", "-b", "main"])?
+                git(repo, "2026-05-04T09:00:00Z", ["config", "user.name", "set in $name"])?
+                git(repo, "2026-05-04T09:00:00Z", ["commit", "-q", "--allow-empty", "-m", subject.clone()])?
+            }
+        }
+        let words = on_disk(folder, "update", "$folder/x.db")?
+        let settings = std.sys.Fs.read_text(words[2])?
+        std.sys.write_text(words[2], "$settings[sources.git]\nroots = [\"$folder/code\"]\nauthor = \"Ada\"\n")?
+
+        let vars = [
+            ("PATH", path.clone()), ("HOME", folder.clone()), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_DIR", "$folder/code/my-app/.git"), ("GIT_INDEX_FILE", "$folder/code/my-app/.git/index"),
+        ]
+        provide { std.sys.Env.Test, Inheriting(["${v.0}=${v.1}" for v in vars]) } {
+            for v in vars { std.sys.Env.Test.set(v.0, v.1) }
+            assert go_with(words, "") == ok("git: 2 events scanned\n2 auto attributions written\n")
+            provide { sql.sqlite.Open("$folder/x.db", .{}) } {
+                assert sql.column<str>(sql"SELECT repo || ' ' || detail FROM events ORDER BY repo")? == ["alpha PROJ-1: x", "my-app PROJ-2: y"]
+            }
+            assert go_with(["init", "--config", "$folder/new.toml"], "").code == 0
+            assert !std.sys.Fs.read_text("$folder/new.toml")?.contains("set in my-app")
+        }
+    }
+}
+
+/// A git that finds nothing in the folder `alpha` and fails in every other.
+priv layer FailingGit: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Output { status: .Code(if cmd.cwd.ends_with("/alpha") { 0 } else { 128 }), stdout: "", stderr: "fatal" }
+    }
+    ..
+}
+
+test "one warning tells how many folders git can't read, and which is the first" {
+    provide { Desk, FailingGit, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        at_home()?
+        configure("[sources.git]\nroots = [\"~/code\"]\nauthor = \"Ada\"\n", "")?
+        std.sys.Fs.make_dir_all("$PROGRAM_HOME/code/alpha/.git")?
+        assert go("ingest") == ok("git: 0 events scanned\n")
+        for name in ["my-app", "my\u{1b}app", "other"] { std.sys.Fs.make_dir_all("$PROGRAM_HOME/code/$name/.git")? }
+        let warning = "warning: git folders skipped because they can't be read: 3, the first is /home/ada/code/my app\n"
+        assert go("ingest") == Ran { code: 0, out: "git: 0 events scanned\n", err: warning.clone() }
+        assert go("update") == Ran { code: 0, out: "git: 0 events scanned\n0 auto attributions written\n", err: warning }
+    }
+}
+
 test "attribute decides about new events, and with --all again about every one" {
     provide { Desk, http.Client.Stub(http.ClientStubConfig.empty()) } {
         at_home()?

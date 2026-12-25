@@ -6,13 +6,13 @@ priv layer worklog.core.Sources.Fake(infos: Vec<worklog.core.Sources.Info>, even
 needs { std.sys.Fs } {
     fn list() -> Vec<worklog.core.Sources.Info> { infos.clone() }
 
-    fn scan(name: str, options: worklog.core.Sources.ScanOptions) -> Vec<worklog.core.RawEvent>
+    fn scan(name: str, options: worklog.core.Sources.ScanOptions) -> worklog.core.Sources.Found
     fails { worklog.core.Sources.Error } {
         note("/log", "$name scanned from ${options.from.to_str()}")
         if name == failing {
             fail worklog.core.Sources.Error { source: name.clone(), message: "can't read it" }
         }
-        events.lookup(name) ?? []
+        worklog.core.Sources.Found { events: events.lookup(name) ?? [], skipped: [] }
     }
 }
 
@@ -179,7 +179,7 @@ priv fn dump() -> Vec<str> needs { sql.Db } fails { sql.Error } {
 }
 
 priv fn counts(pairs: Vec<(str, u64)>) -> Vec<SourceCount> {
-    [SourceCount { name: pair.0.clone(), scanned: pair.1 } for pair in pairs]
+    [SourceCount { name: pair.0.clone(), scanned: pair.1, skipped: [] } for pair in pairs]
 }
 
 test "ingest saves every enabled source and returns what each scan found" {
