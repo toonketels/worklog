@@ -1,0 +1,425 @@
+namespace worklog.core
+
+priv const ONE_HOUR: std.time.Duration = std.time.Duration { ns: 3_600_000_000_000 }
+
+priv const QUARTER: std.time.Duration = std.time.Duration { ns: 900_000_000_000 }
+
+/// An event nobody has judged yet. `when` is a time on 1 May 2026, or a full instant.
+priv fn moment(id: i64, when: str) -> Judged fails { std.Malformed } {
+    let instant = if when.contains("T") { when.clone() } else { "2026-05-01T${when}Z" }
+    Judged {
+        event: Event {
+            id,
+            natural_key: "zsh:$id",
+            at: std.time.parse_rfc3339(instant)?,
+            source: "zsh",
+            repo: .None,
+            kind: "command",
+            detail: "x",
+            context: Map.new(),
+        },
+        attribution: .None,
+    }
+}
+
+priv fn Judged.decided(move j: Judged, move work: Work, basis: Basis) -> Judged {
+    let event_id = j.event.id
+    Judged { attribution: .Some(Attribution { event_id, work, reason: "x", basis }), ..j }
+}
+
+/// `moment` with a sure automatic decision for `ticket`.
+priv fn moment_for(id: i64, when: str, ticket: str) -> Judged fails { std.Malformed } {
+    moment(id, when)?.decided(.Ticket(ticket.clone()), .Auto(.High))
+}
+
+priv fn hour_blocks(move sorted: Vec<Judged>) -> Vec<Block> {
+    blocks(move sorted, ONE_HOUR, QUARTER)
+}
+
+priv fn utc_intervals(move sorted: Vec<Judged>) -> Vec<Interval>
+    needs { std.sys.Fs } fails { time.TzError, std.sys.IoError } {
+    intervals(hour_blocks(move sorted), utc()?)
+}
+
+/// The id of the event an interval's decision comes from, or 0 when there is none.
+priv fn Interval.anchor(i: Interval) -> i64 {
+    match i.verdict {
+        .Unresolved => 0,
+        .Resolved { anchor, .. } => anchor,
+    }
+}
+
+priv fn anchors_of(rows: Vec<Interval>) -> Vec<i64> {
+    [row.anchor() for row in rows]
+}
+
+/// `day start end seconds` for each interval.
+priv fn pieces_of(rows: Vec<Interval>) -> Vec<str> {
+    [
+        "${row.day.to_str()} ${format_ts(row.start)} ${format_ts(row.end)} ${row.seconds}"
+        for row in rows
+    ]
+}
+
+test "judge sorts by time, then source, then natural key, and attaches decisions" {
+    let base = moment(1, "10:00:00")?.event
+    let events: Vec<Event> = [
+        Event { id: 1, natural_key: "zsh:2", ..base.clone() },
+        Event { id: 2, natural_key: "git:1", source: "git", ..base.clone() },
+        Event { id: 3, natural_key: "zsh:1", ..base.clone() },
+        Event { id: 4, natural_key: "zsh:0", at: std.time.parse_rfc3339("2026-05-01T10:00:00.001Z")?, ..base.clone() },
+        Event { id: 5, natural_key: "zsh:9", at: std.time.parse_rfc3339("2026-05-01T09:59:59Z")?, ..base.clone() },
+    ]
+    let decision = Attribution { event_id: 3, work: .Other, reason: "x", basis: .Manual }
+    let current: Map<i64, Attribution> = Map.new()
+    current.insert(3, decision.clone())
+    let judged = judge(move events, current)
+    assert [j.event.id for j in judged] == [5, 2, 3, 1, 4]
+    assert judged[2].attribution == .Some(decision)
+    assert judged[0].attribution == .None
+}
+
+test "no events give no blocks and no intervals" {
+    provide { std.sys.SystemFs } {
+        assert hour_blocks([]).len() == 0
+        assert utc_intervals([])? == []
+    }
+}
+
+test "only a gap longer than the limit splits blocks" {
+    let bs = hour_blocks([
+        moment(1, "10:00:00")?,
+        moment(2, "11:00:00")?,
+        moment(3, "12:00:00.001")?,
+    ])
+    assert [b.events.len() for b in bs] == [2, 1]
+    assert format_ts(bs[0].start) == "2026-05-01T09:45:00.000Z"
+    assert format_ts(bs[0].end()) == "2026-05-01T11:00:00.000Z"
+    assert format_ts(bs[1].start) == "2026-05-01T11:45:00.001Z"
+}
+
+test "a block with one event lasts as long as the lead-in" {
+    provide { std.sys.SystemFs } {
+        let rows = utc_intervals([moment(7, "10:00:00")?])?
+        assert rows == [Interval {
+            day: Day.parse("2026-05-01")?,
+            block_id: "2026-05-01#1",
+            start: std.time.parse_rfc3339("2026-05-01T09:45:00Z")?,
+            end: std.time.parse_rfc3339("2026-05-01T10:00:00Z")?,
+            seconds: 900,
+            verdict: .Unresolved,
+            event_id: 7,
+        }]
+    }
+}
+
+test "an event claims the time since the previous one" {
+    provide { std.sys.SystemFs } {
+        let rows = utc_intervals([
+            moment_for(1, "10:00:00", "PROJ-1")?,
+            moment_for(2, "10:30:00", "PROJ-2")?,
+        ])?
+        assert [row.seconds for row in rows] == [900, 1800]
+        assert [row.event_id for row in rows] == [1, 2]
+        assert rows[0].verdict == .Resolved { work: .Ticket("PROJ-1"), basis: .Auto(.High), anchor: 1 }
+        assert rows[1].verdict == .Resolved { work: .Ticket("PROJ-2"), basis: .Auto(.High), anchor: 2 }
+    }
+}
+
+test "an undecided event takes the whole decision of its nearest decided neighbour" {
+    provide { std.sys.SystemFs } {
+        let rows = utc_intervals([
+            moment_for(1, "10:00:00", "PROJ-1")?,
+            moment(2, "10:10:00")?,
+            moment(3, "10:30:00")?.decided(.Other, .Manual),
+            moment(4, "10:40:00")?,
+            moment(5, "10:50:00")?,
+        ])?
+        assert anchors_of(rows) == [1, 1, 3, 3, 3]
+        assert rows[4].verdict == .Resolved { work: .Other, basis: .Manual, anchor: 3 }
+    }
+}
+
+test "the earlier of two equally near neighbours wins" {
+    provide { std.sys.SystemFs } {
+        let rows = utc_intervals([
+            moment_for(10, "10:00:00", "PROJ-1")?,
+            moment(11, "10:10:00")?,
+            moment_for(12, "10:20:00", "PROJ-2")?,
+        ])?
+        assert rows[1].event_id == 11
+        assert anchors_of(rows) == [10, 10, 12]
+    }
+}
+
+test "the first of several neighbours with the same time wins" {
+    provide { std.sys.SystemFs } {
+        // All before the undecided event.
+        assert anchors_of(utc_intervals([
+            moment_for(1, "10:00:00", "PROJ-1")?,
+            moment_for(2, "10:00:00", "PROJ-2")?,
+            moment(3, "10:10:00")?,
+        ])?) == [1, 2, 1]
+        // All after it.
+        assert anchors_of(utc_intervals([
+            moment(1, "10:00:00")?,
+            moment_for(2, "10:10:00", "PROJ-1")?,
+            moment_for(3, "10:10:00", "PROJ-2")?,
+        ])?) == [2, 2, 3]
+        // At the same instant, on both sides of it in the list.
+        assert anchors_of(utc_intervals([
+            moment_for(1, "10:00:00", "PROJ-1")?,
+            moment_for(2, "10:00:00", "PROJ-2")?,
+            moment(3, "10:00:00")?,
+            moment_for(4, "10:00:00", "PROJ-3")?,
+        ])?) == [1, 2, 1, 4]
+        // At the same instant but later in the list, with an older one before.
+        assert anchors_of(utc_intervals([
+            moment_for(1, "09:59:59", "PROJ-1")?,
+            moment(2, "10:00:00")?,
+            moment_for(3, "10:00:00", "PROJ-2")?,
+            moment_for(4, "10:00:00", "PROJ-3")?,
+        ])?) == [1, 3, 3, 4]
+    }
+}
+
+test "a decision doesn't reach into another block" {
+    provide { std.sys.SystemFs } {
+        let rows = utc_intervals([moment_for(1, "10:00:00", "PROJ-1")?, moment(2, "11:00:01")?])?
+        assert rows[1].verdict == .Unresolved
+    }
+}
+
+test "an unsure decision is passed on, but doesn't decide a block" {
+    provide { std.sys.SystemFs } {
+        let unsure: Vec<Judged> = [
+            moment(1, "10:00:00")?.decided(.Ticket("PROJ-5"), .Auto(.Low)),
+            moment(2, "10:10:00")?,
+        ]
+        let bs = hour_blocks(move unsure)
+        assert !bs[0].has_deciding()
+        assert intervals(bs, utc()?)[1].verdict
+            == .Resolved { work: .Ticket("PROJ-5"), basis: .Auto(.Low), anchor: 1 }
+    }
+    assert !hour_blocks([moment(1, "10:00:00")?])[0].has_deciding()
+    assert hour_blocks([
+        moment(1, "10:00:00")?,
+        moment(2, "10:10:00")?.decided(.Ticket("PROJ-1"), .Auto(.Med)),
+    ])[0].has_deciding()
+    assert hour_blocks([moment(1, "10:00:00")?.decided(.Other, .Manual)])[0].has_deciding()
+}
+
+test "time across midnight is split, and both parts keep the block, event and decision" {
+    provide { std.sys.SystemFs } {
+        let rows = utc_intervals([
+            moment_for(21, "23:30:00", "PROJ-1")?,
+            moment_for(22, "2026-05-02T00:30:00Z", "PROJ-1")?,
+        ])?
+        assert pieces_of(rows) == [
+            "2026-05-01 2026-05-01T23:15:00.000Z 2026-05-01T23:30:00.000Z 900",
+            "2026-05-01 2026-05-01T23:30:00.000Z 2026-05-02T00:00:00.000Z 1800",
+            "2026-05-02 2026-05-02T00:00:00.000Z 2026-05-02T00:30:00.000Z 1800",
+        ]
+        assert [row.block_id.clone() for row in rows] == ["2026-05-01#1", "2026-05-01#1", "2026-05-01#1"]
+        assert [row.event_id for row in rows] == [21, 22, 22]
+        assert anchors_of(rows) == [21, 22, 22]
+    }
+}
+
+test "an event exactly at midnight belongs to the day that ends" {
+    provide { std.sys.SystemFs } {
+        let rows = utc_intervals([
+            moment(1, "2026-05-02T00:00:00Z")?,
+            moment(2, "2026-05-02T00:00:00Z")?,
+        ])?
+        assert pieces_of(rows) == [
+            "2026-05-01 2026-05-01T23:45:00.000Z 2026-05-02T00:00:00.000Z 900",
+            "2026-05-02 2026-05-02T00:00:00.000Z 2026-05-02T00:00:00.000Z 0",
+        ]
+    }
+}
+
+test "a long gap is split at every midnight" {
+    provide { std.sys.SystemFs } {
+        let bs = blocks(
+            [moment(1, "12:00:00")?, moment(2, "2026-05-03T12:00:00Z")?],
+            std.time.seconds(200_000),
+            std.time.seconds(0),
+        )
+        assert pieces_of(intervals(bs, utc()?)) == [
+            "2026-05-01 2026-05-01T12:00:00.000Z 2026-05-01T12:00:00.000Z 0",
+            "2026-05-01 2026-05-01T12:00:00.000Z 2026-05-02T00:00:00.000Z 43200",
+            "2026-05-02 2026-05-02T00:00:00.000Z 2026-05-03T00:00:00.000Z 86400",
+            "2026-05-03 2026-05-03T00:00:00.000Z 2026-05-03T12:00:00.000Z 43200",
+        ]
+    }
+}
+
+test "blocks are numbered within the day their lead-in starts on" {
+    provide { std.sys.SystemFs } {
+        let rows = utc_intervals([
+            moment(1, "08:00:00")?,
+            moment(2, "12:00:00")?,
+            moment(3, "2026-05-02T00:10:00Z")?,
+            moment(4, "2026-05-02T09:00:00Z")?,
+        ])?
+        assert [row.block_id.clone() for row in rows]
+            == ["2026-05-01#1", "2026-05-01#2", "2026-05-01#3", "2026-05-01#3", "2026-05-02#1"]
+    }
+}
+
+test "events at the same instant keep an interval of 0 seconds" {
+    provide { std.sys.SystemFs } {
+        let rows = utc_intervals([moment(1, "10:00:00")?, moment(2, "10:00:00")?])?
+        assert [row.seconds for row in rows] == [900, 0]
+    }
+}
+
+test "part seconds are dropped from each interval" {
+    provide { std.sys.SystemFs } {
+        let rows = utc_intervals([
+            moment(1, "10:00:00")?,
+            moment(2, "10:00:01.600")?,
+            moment(3, "10:00:03.200")?,
+        ])?
+        assert [row.seconds for row in rows] == [900, 1, 1]
+    }
+}
+
+test "when the clock falls back across midnight, the new day has already started" {
+    provide { std.sys.SystemFs } {
+        // On 7 November 2010 at 00:01 the clock went back to 23:01, so midnight came at 03:00Z and 04:00Z.
+        let z = load("America/Goose_Bay")?
+        let again = std.time.parse_rfc3339("2010-11-07T03:30:00Z")?
+        assert z.day_of(again).to_str() == "2010-11-06"
+        assert z.hhmm(again) == "23:30"
+
+        let through = hour_blocks([
+            moment(1, "2010-11-07T02:50:00Z")?,
+            moment(2, "2010-11-07T03:30:00Z")?,
+            moment(3, "2010-11-07T03:30:00Z")?,
+            moment(4, "2010-11-07T04:20:00Z")?,
+        ])
+        assert pieces_of(intervals(through, z)) == [
+            "2010-11-06 2010-11-07T02:35:00.000Z 2010-11-07T02:50:00.000Z 900",
+            "2010-11-06 2010-11-07T02:50:00.000Z 2010-11-07T03:00:00.000Z 600",
+            "2010-11-07 2010-11-07T03:00:00.000Z 2010-11-07T03:30:00.000Z 1800",
+            "2010-11-07 2010-11-07T03:30:00.000Z 2010-11-07T03:30:00.000Z 0",
+            "2010-11-07 2010-11-07T03:30:00.000Z 2010-11-07T04:20:00.000Z 3000",
+        ]
+    }
+}
+
+test "a skipped calendar day gets no time" {
+    provide { std.sys.SystemFs } {
+        // Apia went from the end of 29 December 2011 straight to 31 December.
+        let bs = hour_blocks([moment(1, "2011-12-30T10:05:00Z")?])
+        assert pieces_of(intervals(bs, load("Pacific/Apia")?)) == [
+            "2011-12-29 2011-12-30T09:50:00.000Z 2011-12-30T10:00:00.000Z 600",
+            "2011-12-31 2011-12-30T10:00:00.000Z 2011-12-30T10:05:00.000Z 300",
+        ]
+    }
+}
+
+/// 1 to 40 events that start within a day of a clock change in Berlin. Several often share a time.
+priv fn random_history(mut t: std.Tape) -> Vec<Judged> {
+    // 2026-03-29T01:00:00Z and 2026-10-25T01:00:00Z.
+    let change = if t.bool() { 1_774_746_000 } else { 1_792_890_000 }
+    let first = change + t.int_span(-86_400, 86_400)
+    let history: Vec<Judged> = []
+    let count = t.uint_span(1, 40).to_i64()
+    loop (id = 1, secs = first) {
+        if id > count { break }
+        let event = Event {
+            id,
+            natural_key: "zsh:${100 + id}",
+            at: std.time.Timestamp { ns: secs * 1_000_000_000 },
+            source: "zsh",
+            repo: .None,
+            kind: "command",
+            detail: "x",
+            context: Map.new(),
+        }
+        let undecided = Judged { event, attribution: .None }
+        history.push(match t.pick(6) {
+            0 => undecided.decided(.Ticket("PROJ-1"), .Auto(.High)),
+            1 => undecided.decided(.Ticket("OPS-2"), .Auto(.Low)),
+            2 => undecided.decided(.Other, .Manual),
+            _ => undecided,
+        })
+        let pause = if t.pick(3) == 0 { 0 } else { t.int_span(0, 10_800) }
+        continue(id + 1, secs + pause)
+    }
+    history
+}
+
+/// Whether the intervals of each block run from its start to its end without a hole or an overlap,
+/// each within one day, and their seconds add up.
+priv fn covers_exactly(bs: Vec<Block>, rows: Vec<Interval>, z: Zone) -> bool {
+    let next: u64 = 0
+    for b in bs {
+        let from = b.start
+        let seconds = 0
+        for j in b.events {
+            while next < rows.len() && rows[next].event_id == j.event.id {
+                let row = rows[next]
+                if row.start != from || row.end < row.start { return false }
+                if z.day_of(row.start) != row.day { return false }
+                let last = std.time.Timestamp { ns: std.num.max(row.start.ns, row.end.ns - 1) }
+                if z.day_of(last) != row.day { return false }
+                from = row.end
+                seconds += row.seconds
+                next += 1
+            }
+            if from != j.event.at { return false }
+        }
+        if from != b.end() || seconds != std.time.between(b.start, b.end()).ns / 1_000_000_000 { return false }
+    }
+    next == rows.len()
+}
+
+test "every second of a block lands in exactly one interval" {
+    provide { std.sys.SystemFs } {
+        let z = load("Europe/Berlin")?
+        verify.property(seed: 1, trials: 200) { mut t =>
+            let bs = hour_blocks(random_history(mut t))
+            covers_exactly(bs, intervals(bs, z), z)
+        }
+    }
+}
+
+/// The id of the event that decides `j`, found by comparing it with every decided event of its block.
+priv fn nearest_decided(b: Block, j: Judged) -> i64 {
+    if j.attribution is .Some(_) { return j.event.id }
+    let best: Option<(i64, i64, i64)> = .None
+    for other in b.events {
+        if other.attribution is .None { continue }
+        let distance = std.time.between(other.event.at, j.event.at).ns.abs()
+        let key = (distance, other.event.at.ns, other.event.id)
+        let nearer = match best {
+            .None => true,
+            .Some(found) => (key.0, key.1) < (found.0, found.1),
+        }
+        if nearer { best = .Some(key) }
+    }
+    match best {
+        .None => 0,
+        .Some(found) => found.2,
+    }
+}
+
+test "decisions come from the nearest decided event of the block" {
+    provide { std.sys.SystemFs } {
+        let z = utc()?
+        verify.property(seed: 2, trials: 200) { mut t =>
+            let bs = hour_blocks(random_history(mut t))
+            let expected: Map<i64, i64> = Map.new()
+            for b in bs {
+                for j in b.events {
+                    expected.insert(j.event.id, nearest_decided(b, j))
+                }
+            }
+            intervals(bs, z).all { row => expected.lookup(row.event_id) == .Some(row.anchor()) }
+        }
+    }
+}

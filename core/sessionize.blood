@@ -1,0 +1,172 @@
+namespace worklog.core
+
+/// An event with the decision about it, if there is one.
+@derive(Eq, Show)
+pub struct Judged {
+    pub event: Event
+    pub attribution: Option<Attribution>
+}
+
+/// A run of events without a long gap. It holds at least one event.
+@derive(Eq, Show)
+pub struct Block {
+    /// When the first event happened, less the lead-in.
+    pub start: std.time.Timestamp
+    pub events: Vec<Judged>
+}
+
+/// When the last event happened.
+pub fn Block.end(b: Block) -> std.time.Timestamp {
+    b.events[b.events.len() - 1].event.at
+}
+
+/// Whether some event in the block has a decision that settles what it was for.
+pub fn Block.has_deciding(b: Block) -> bool {
+    b.events.any { j =>
+        match j.attribution {
+            .None => false,
+            .Some(attribution) => attribution.basis.is_deciding(),
+        }
+    }
+}
+
+/// Pairs each event with its decision, sorted by time, then source, then natural key. `current` is
+/// keyed by event id.
+pub fn judge(move events: Vec<Event>, current: Map<i64, Attribution>) -> Vec<Judged> {
+    events.sort_by { a, b =>
+        a.at.cmp(b.at)
+            .then_with() { a.source.cmp(b.source) }
+            .then_with() { a.natural_key.cmp(b.natural_key) }
+    }
+    let judged: Vec<Judged> = []
+    for event in move events {
+        let attribution = current.lookup(event.id)
+        judged.push(Judged { event, attribution })
+    }
+    judged
+}
+
+/// Splits events, sorted as `judge` does, wherever two are more than `gap` apart. Each block starts
+/// `pad` before its first event.
+pub fn blocks(move sorted: Vec<Judged>, gap: std.time.Duration, pad: std.time.Duration) -> Vec<Block> {
+    let bs: Vec<Block> = []
+    for judged in move sorted {
+        let at = judged.event.at
+        let count = bs.len()
+        if count > 0 && std.time.between(bs[count - 1].end(), at) <= gap {
+            bs[count - 1].events.push(judged)
+        } else {
+            bs.push(Block { start: std.time.Timestamp { ns: at.ns - pad.ns }, events: [judged] })
+        }
+    }
+    bs
+}
+
+/// The time each event claims: from the previous event of its block, or the block's start, to the
+/// event itself, split where a new day starts in `z`. An event without a decision takes the one of the
+/// nearest event in its block that has one.
+pub fn intervals(bs: Vec<Block>, z: Zone) -> Vec<Interval> {
+    let blocks_on: Map<Day, u64> = Map.new()
+    let rows: Vec<Interval> = []
+    for b in bs {
+        let day = z.day_of(b.start)
+        let number = (blocks_on.lookup(day) ?? 0) + 1
+        blocks_on.insert(day, number)
+        let block_id = "${day.to_str()}#$number"
+        let anchors = anchors(b.events)
+        let start = b.start
+        for i in 0..b.events.len() {
+            let event = b.events[i].event
+            let verdict = verdict_from(b.events, anchors[i])
+            for piece in split_by_day(start, event.at, z) {
+                rows.push(Interval {
+                    day: piece.day,
+                    block_id: block_id.clone(),
+                    start: piece.start,
+                    end: piece.end,
+                    seconds: std.time.between(piece.start, piece.end).ns / NANOS_PER_SECOND,
+                    verdict: verdict.clone(),
+                    event_id: event.id,
+                })
+            }
+            start = event.at
+        }
+    }
+    rows
+}
+
+/// For each event the index of the one whose decision applies to it: itself, or else the nearest that
+/// has a decision. Of equally near ones the earlier wins, and of those at the same time the first.
+priv fn anchors(events: Vec<Judged>) -> Vec<Option<u64>> {
+    let count = events.len()
+    // The first decided event at or after each index. It is also the first of those at its time.
+    let following: Vec<Option<u64>> = Vec.filled(count, .None)
+    let next: Option<u64> = .None
+    for back in 1..=count {
+        let i = count - back
+        if events[i].attribution.is_some() { next = .Some(i) }
+        following[i] = next
+    }
+    let anchors: Vec<Option<u64>> = []
+    let previous: Option<u64> = .None
+    for i in 0..count {
+        if events[i].attribution.is_some() {
+            anchors.push(.Some(i))
+            // A later one at the same time doesn't replace the first.
+            if previous is .Some(p) && events[p].event.at == events[i].event.at { continue }
+            previous = .Some(i)
+        } else {
+            anchors.push(nearer(events, i, previous, following[i]))
+        }
+    }
+    anchors
+}
+
+/// Which of the decided events around event `i` is nearer to it. A tie goes to `previous`.
+priv fn nearer(events: Vec<Judged>, i: u64, previous: Option<u64>, following: Option<u64>) -> Option<u64> {
+    let .Some(p) = previous else { return following }
+    let .Some(f) = following else { return previous }
+    let at = events[i].event.at
+    let since = std.time.between(events[p].event.at, at)
+    let until = std.time.between(at, events[f].event.at)
+    if since <= until { previous } else { following }
+}
+
+priv fn verdict_from(events: Vec<Judged>, anchor: Option<u64>) -> Verdict {
+    let .Some(i) = anchor else { return .Unresolved }
+    let .Some(attribution) = events[i].attribution else { return .Unresolved }
+    .Resolved {
+        work: attribution.work.clone(),
+        basis: attribution.basis,
+        anchor: events[i].event.id,
+    }
+}
+
+/// A stretch of time within one day.
+@derive(Copy)
+priv struct Piece {
+    day: Day
+    start: std.time.Timestamp
+    end: std.time.Timestamp
+}
+
+/// Splits the time from `start` to `end` where a new day starts. An end exactly there doesn't split.
+/// A day that has started stays the current one, even when the clock falls back to the day before.
+priv fn split_by_day(start: std.time.Timestamp, end: std.time.Timestamp, z: Zone) -> Vec<Piece> {
+    let pieces: Vec<Piece> = []
+    loop (from = start, day = z.day_of(start)) {
+        let tomorrow = day.add_days(1)
+        let boundary = z.start_of(tomorrow)
+        if boundary <= from {
+            // The clock fell back across midnight, or skipped a day: `tomorrow` has already started.
+            continue(from, tomorrow)
+        }
+        if end <= boundary {
+            pieces.push(Piece { day, start: from, end })
+            break
+        }
+        pieces.push(Piece { day, start: from, end: boundary })
+        continue(boundary, tomorrow)
+    }
+    pieces
+}
