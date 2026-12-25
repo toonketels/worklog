@@ -1,0 +1,84 @@
+namespace worklog.core
+
+test "canonical upper-cases the key and turns _ into -" {
+    let m = TicketMatcher.new(["PROJ"])?
+    assert m.canonical("proj_12") == "PROJ-12"
+    assert m.canonical("PROJ-7") == "PROJ-7"
+    assert m.canonical("feature/proj-7-login") == "PROJ-7"
+    assert m.canonical("proj-007") == "PROJ-007"
+}
+
+test "canonical only upper-cases text without a ticket" {
+    let m = TicketMatcher.new(["PROJ"])?
+    assert m.canonical("other") == "OTHER"
+    assert m.canonical("ops-1 café") == "OPS-1 CAFÉ"
+}
+
+test "find_first takes the leftmost match" {
+    let m = TicketMatcher.new(["PROJ", "OPS"])?
+    assert m.find_first("my-app-api-proj_12_login") == .Some("PROJ-12")
+    assert m.find_first("zz PROJ-2 then PROJ-1") == .Some("PROJ-2")
+    assert m.find_first("OPS-9 before PROJ-1") == .Some("OPS-9")
+    assert m.find_first("no ticket here") is .None
+}
+
+test "find_all keeps first-seen order without repeats" {
+    let m = TicketMatcher.new(["PROJ"])?
+    assert m.find_all("PROJ-3 then proj-45 then PROJ_3") == ["PROJ-3", "PROJ-45"]
+    assert m.find_all("") == []
+}
+
+test "keys match in any case with - or _ but never inside a word" {
+    let m = TicketMatcher.new(["PROJ", "AB"])?
+    assert m.find_all("fix proj_12 and PROJ-12, then ab-3") == ["PROJ-12", "AB-3"]
+    assert m.find_first("GRAB-12") is .None
+    assert m.find_first("9AB-12") is .None
+    assert m.find_first("feature/PROJ-7-login") == .Some("PROJ-7")
+}
+
+test "a match needs a separator and a digit, and nothing after" {
+    let m = TicketMatcher.new(["PROJ"])?
+    assert m.find_all("PROJ PROJ- PROJ12 PROJ 12 PROJ-x PROJ") == []
+    assert m.find_first("PROJ-12abc") == .Some("PROJ-12")
+    assert m.find_first("PROJ-PROJ-3") == .Some("PROJ-3")
+}
+
+test "a key that ends another key does not match inside it" {
+    let m = TicketMatcher.new(["OPS", "DEVOPS"])?
+    assert m.find_all("DEVOPS-3") == ["DEVOPS-3"]
+    assert m.find_all("devops-3 and ops-4") == ["DEVOPS-3", "OPS-4"]
+}
+
+test "the longest key wins and its text is not matched again" {
+    let m = TicketMatcher.new(["B", "A", "A_1", "A_B"])?
+    assert m.find_all("A_1-5") == ["A_1-5"]
+    assert m.find_all("A_B-3") == ["A_B-3"]
+    assert m.find_all("A_1") == ["A-1"]
+}
+
+test "non-ASCII text around keys is harmless" {
+    let m = TicketMatcher.new(["PROJ"])?
+    assert m.find_all("é PROJ-1é 🙂proj_2🙂 PRÖJ-3 PROJ-é 日本") == ["PROJ-1", "PROJ-2"]
+    assert m.commit_prefix("PROJ-4é") == .Some("PROJ-4")
+    assert m.commit_prefix("é PROJ-4") is .None
+}
+
+test "the commit rule is strict" {
+    let m = TicketMatcher.new(["PROJ"])?
+    assert m.commit_prefix("PROJ-12: add login") == .Some("PROJ-12")
+    assert m.commit_prefix("proj-12: add login") is .None
+    assert m.commit_prefix("PROJ_12: add login") is .None
+    assert m.commit_prefix("fix PROJ-12") is .None
+    assert m.commit_prefix("") is .None
+}
+
+test "at least one key is required" {
+    assert (try TicketMatcher.new([])).is_err()
+}
+
+test "a key is upper-case ASCII, starting with a letter" {
+    for key in ["", "proj", "Proj", "1AB", "_AB", "PR-J", "PR J", "PRÖJ"] {
+        assert (try TicketMatcher.new(["OPS", key.clone()])).err() == .Some(.BadKey(key.clone()))
+    }
+    assert TicketMatcher.new(["A", "B2_C", "A"])?.find_all("a-1 b2_c-2") == ["A-1", "B2_C-2"]
+}

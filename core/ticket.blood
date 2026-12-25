@@ -1,0 +1,109 @@
+namespace worklog.core
+
+/// Finds the ticket keys of the configured projects in text. A ticket is a key, `-` or `_`, and digits.
+pub struct TicketMatcher {
+    /// Upper case, longest first, so that the key `A_1` wins over `A` in `A_1-5`.
+    priv keys: Vec<str>
+}
+
+/// Why a set of project keys was refused.
+@derive(Eq, Show)
+pub enum TicketMatcher.Error {
+    NoKeys
+    /// The key that is not `[A-Z][A-Z0-9_]*`.
+    BadKey(str)
+}
+
+/// A ticket found in a text.
+priv struct Found {
+    ticket: str
+    /// The byte after its last digit.
+    end: u64
+}
+
+/// A matcher for the project keys, each written as `[A-Z][A-Z0-9_]*`.
+pub fn TicketMatcher.new(keys: Vec<str>) -> TicketMatcher fails { TicketMatcher.Error } {
+    if keys.is_empty() { fail .NoKeys }
+    for key in keys {
+        if !is_key(key) { fail .BadKey(key.clone()) }
+    }
+    let longest_first = keys.clone()
+    longest_first.sort_by { a, b => b.len().cmp(a.len()) }
+    TicketMatcher { keys: longest_first }
+}
+
+/// The leftmost ticket in `text`, in any case, not preceded by an ASCII letter or digit.
+pub fn TicketMatcher.find_first(m: TicketMatcher, text: str) -> Option<str> {
+    for at in 0..text.len() {
+        if match_at(m, text, at) is .Some(found) { return .Some(found.ticket.clone()) }
+    }
+    .None
+}
+
+/// Every ticket in `text` once, in the order first seen.
+pub fn TicketMatcher.find_all(m: TicketMatcher, text: str) -> Vec<str> {
+    let tickets: Vec<str> = []
+    loop (at: u64 = 0) {
+        if at >= text.len() { break }
+        if match_at(m, text, at) is .Some(found) {
+            if !tickets.contains(found.ticket) { tickets.push(found.ticket.clone()) }
+            continue(found.end)
+        }
+        continue(at + 1)
+    }
+    tickets
+}
+
+/// The ticket that a commit subject starts with, only when written exactly as `KEY-digits`.
+pub fn TicketMatcher.commit_prefix(m: TicketMatcher, subject: str) -> Option<str> {
+    let .Some(found) = match_at(m, subject, 0) else { return .None }
+    // The ticket is in its canonical form, so this holds only for an upper-case key and `-`.
+    if !subject.starts_with(found.ticket) { return .None }
+    .Some(found.ticket.clone())
+}
+
+/// `raw` as `KEY-digits`, from the first ticket in it. Text without one is only upper-cased.
+pub fn TicketMatcher.canonical(m: TicketMatcher, raw: str) -> str {
+    m.find_first(raw) ?? std.text.upper(raw)
+}
+
+priv fn is_key(key: str) -> bool {
+    if key.is_empty() || !std.text.is_ascii_upper(key.byte(0)) { return false }
+    for i in 1..key.len() {
+        let b = key.byte(i)
+        if !(std.text.is_ascii_upper(b) || std.text.is_ascii_digit(b) || b == '_') { return false }
+    }
+    true
+}
+
+/// The ticket that starts at byte `at` of `text`.
+priv fn match_at(m: TicketMatcher, text: str, at: u64) -> Option<Found> {
+    if at > 0 && std.text.is_ascii_alnum(text.byte(at - 1)) { return .None }
+    for key in m.keys {
+        if !has_key_at(text, at, key) { continue }
+        let separator = at + key.len()
+        if separator >= text.len() || (text.byte(separator) != '-' && text.byte(separator) != '_') { continue }
+        let digits = separator + 1
+        let end = digits_end(text, digits)
+        // Both bounds follow ASCII bytes or end a run of them, so the slice is on character boundaries.
+        if end > digits { return .Some(Found { ticket: "$key-${text[digits..end]}", end: end }) }
+    }
+    .None
+}
+
+/// Whether `key` is at byte `at` of `text`, ignoring ASCII case.
+priv fn has_key_at(text: str, at: u64, key: str) -> bool {
+    if at + key.len() > text.len() { return false }
+    for i in 0..key.len() {
+        if std.text.ascii_upper(text.byte(at + i)) != key.byte(i) { return false }
+    }
+    true
+}
+
+/// The first byte from `at` on that is not a digit.
+priv fn digits_end(text: str, at: u64) -> u64 {
+    loop (end: u64 = at) {
+        if end >= text.len() || !std.text.is_ascii_digit(text.byte(end)) { return end }
+        continue(end + 1)
+    }
+}
