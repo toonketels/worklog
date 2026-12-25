@@ -4,6 +4,15 @@ priv const NANOS_PER_MILLI: i64 = 1_000_000
 
 priv const EXCERPT_CODE_POINTS: u64 = 120
 
+/// 2200-01-01T00:00:00Z.
+priv const TOO_LATE: i64 = 7_258_118_400_000_000_000
+
+/// Whether `at` is in the years 1970 to 2199. Another time comes from a damaged file, and one near the end of the
+/// range of `Timestamp` leaves no room to count with it.
+pub fn is_plausible(at: std.time.Timestamp) -> bool {
+    at.ns >= 0 && at.ns < TOO_LATE
+}
+
 /// `at` in UTC with exactly three decimals, `2026-05-04T09:10:00.000Z`, so that text order is time order.
 pub fn format_ts(at: std.time.Timestamp) -> str {
     let nanos = std.time.format_civil(std.time.utc(at), "%FT%T.%N")

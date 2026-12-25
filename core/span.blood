@@ -9,8 +9,6 @@ pub enum Role {
     Muted
     Command
     Ok
-    Refused
-    Unknown
 }
 
 /// A piece of a line.

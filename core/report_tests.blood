@@ -511,3 +511,12 @@ test "each part of a line has its role" {
     let csv = render_report(rows, Map.new(), Map.new(), ReportOptions { format: .Csv })
     assert csv[1].spans == [Span { text: "2026-05-04,PROJ-1,ticket,1.0", role: .Value }]
 }
+
+test "one line has no control characters, line breaks or marks that turn the direction of text" {
+    assert one_line("a\u{1b}[2J\nb\u{85}c\u{2028}d\u{2029}e") == "a [2J b c d e"
+    for c in ["\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}", "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}"] {
+        assert one_line("a${c}b") == "a b"
+    }
+    // Their neighbours, and text that runs from right to left by itself.
+    for text in ["\u{2027}", "\u{202f}", "\u{2065}", "\u{206a}", "\u{05d0}\u{200f}"] { assert one_line(text) == text }
+}

@@ -324,10 +324,13 @@ test "a setting is marked as required when the parser insists on it" {
 
 test "the matcher needs real project keys" {
     let needed = "config.toml: tracker.jira.project_keys must be set to recognise tickets, such as [\"PROJ\"]"
-    for text in ["", "[tracker.jira]", "[tracker.jira]\nproject_keys = []",
-        "[tracker.jira]\nproject_keys = [\"PROJ\", \"<your-project-key>\"]"] {
+    for text in ["", "[tracker.jira]", "[tracker.jira]\nproject_keys = []"] {
         assert (try parse("$REQUIRED$text")?.matcher()).err() == .Some(Config.Error { message: needed.clone() })
     }
+    let unfilled = parse("$REQUIRED[tracker.jira]\nproject_keys = [\"PROJ\", \"<your-project-key>\"]")?
+    assert (try unfilled.matcher()).err() == .Some(Config.Error {
+        message: "config.toml: tracker.jira.project_keys still has a placeholder; fill it in",
+    })
     let bad = parse("$REQUIRED[tracker.jira]\nproject_keys = [\"proj\"]")?
     assert (try bad.matcher()).err() == .Some(Config.Error {
         message: "config.toml: tracker.jira.project_keys may only hold keys of capital letters, digits and _, such as \"PROJ\"",

@@ -873,6 +873,9 @@ test "a database that can't be used is told in words" {
         provide { sql.sqlite.Open(DB, .{}) } { sql.exec_script("PRAGMA user_version = 99")? }
         assert go("report") == refused("a newer worklog has used the database (version 99); update this one")
 
+        provide { sql.sqlite.Open("/home/ada/other.db", .{}) } { sql.exec_script("CREATE TABLE contacts (name TEXT)")? }
+        assert go("compute --db /home/ada/other.db") == refused("the database belongs to another program: it has tables, but none of worklog's. Use another path")
+
         std.sys.write_text("/home/ada/file", "x")?
         assert go("report --db /home/ada/file/x.db").code == 1
     }
@@ -887,8 +890,16 @@ test "only a regular file can be the database" {
         defer std.r#test.TempDir.close_quiet(move t)
         let link = t.join("link")?
         std.sys.Fs.symlink("/dev/null", link)?
-        for path in [t.path().clone(), "/dev/null", link] {
+        for path in [t.path().clone(), "/dev/null"] {
             assert go_with(on_disk(t.path(), "compute", path)?, "") == refused("can't use $path as the database: it isn't a regular file")
+        }
+        let real = t.join("x.db")?
+        assert go_with(on_disk(t.path(), "compute", real)?, "").code == 0
+        std.sys.Fs.symlink(real, t.join("good")?)?
+        std.sys.Fs.symlink("/none", t.join("dangling")?)?
+        for path in [link, t.join("good")?, t.join("dangling")?] {
+            assert go_with(on_disk(t.path(), "compute", path)?, "")
+                == refused("can't use $path as the database: it is a symbolic link; give the path of the file itself")
         }
     }
 }
@@ -914,6 +925,11 @@ test "a database file never has the number of a standard stream" {
 
 priv fn open_and_close(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.close(std.sys.Fs.open(path, .ReadWrite)?)?
+}
+
+test "a database that can't be opened or written names all the causes" {
+    let message = Fault.Store(.Db(.Connection)).message()
+    assert message == "can't read or write the database; it must be an SQLite file that you may write to, and the disk must not be full"
 }
 
 test "both kinds of busy have the same text" {

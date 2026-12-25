@@ -42,7 +42,7 @@ priv fn context(pairs: Vec<(str, str)>) -> Map<str, str> {
     m
 }
 
-/// Each row of `query` as one text, its columns as SQL literals, so that NULL, '' and 0 differ.
+/// Each row of `table` as one text, its `columns` as SQL literals, so that NULL, '' and 0 differ.
 priv fn literals(table: str, columns: [str]) -> Vec<str> needs { sql.Db } fails { sql.Error } {
     let quoted = ["quote(\"$column\")" for column in columns]
     sql.column<str>(sql.unsafe_raw("SELECT ${std.text.join(quoted, " || ',' || ")} FROM $table ORDER BY rowid"))?
@@ -346,7 +346,7 @@ INSERT INTO events (id, natural_key, ts, source, kind, detail)
          (7, 'g', 't', 'git', 'commit', ''), (8, 'h', 't', 'git', 'commit', ''), (9, 'i', 't', 'git', 'commit', ''),
          (10, 'j', 't', 'git', 'commit', '');
 INSERT INTO auto_attributions
-  VALUES (2, 'PROJ-2', 'auto 2', 'high', 't'), (4, 'PROJ-4', 'auto 4', 'med', 't'), (5, 'PROJ-5', 'auto 5', 'low', 't'),
+  VALUES (2, 'PROJ-2', 'auto 2', 'high', 't'), (3, 'PROJ-3', 'auto 3', 'unknown', 't'), (4, 'PROJ-4', 'auto 4', 'med', 't'), (5, 'PROJ-5', 'auto 5', 'low', 't'),
          (7, 'PROJ-7', 'auto 7', 'med', 't'), (8, 'PROJ-8', 'auto 8', 'high', 't'), (10, 'PROJ-10', 'auto 10', 'high', 't'),
          (98, 'PROJ-98', 'no event', 'high', 't');
 INSERT INTO decisions (id, event_id, action, ticket, reason, decided_at)

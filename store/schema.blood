@@ -7,13 +7,15 @@ pub enum Error {
     Newer { found: i64 }
     /// Another program is writing to it.
     Busy
+    /// It has tables, but none of worklog's.
+    Foreign
     Db(sql.Error)
 }
 
 /// One step of the schema. SQLite's `user_version` holds the version of the last step that ran.
 priv struct Migration {
     version: i64
-    /// Statements that each end in a `;`, and have none anywhere else.
+    /// Statements with a `;` between them, and none anywhere else.
     script: str
 }
 
@@ -23,6 +25,9 @@ priv const MIGRATIONS: [Migration; 3] = [
     Migration { version: 2, script: INTERVAL_EVENTS },
     Migration { version: 3, script: LABELS },
 ]
+
+/// The tables of all versions. One of them is enough to know a database of worklog's.
+priv const TABLES: [str; 6] = ["events", "auto_attributions", "decisions", "tickets", "intervals", "labels"]
 
 // The view is for people who open the file with `sqlite3`. `current_attributions` in repo.blood has its own query.
 priv const INIT: str = """
@@ -107,6 +112,7 @@ CREATE TABLE labels (
 """
 
 /// Brings the database to the newest schema. A step that fails leaves the database as it was before that step.
+/// Refuses one that only has another program's tables.
 pub fn migrate() needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
     migrate_to(MIGRATIONS)?
 }
@@ -114,9 +120,21 @@ pub fn migrate() needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
 priv fn migrate_to(migrations: [Migration]) needs { sql.Db, sql.sqlite.Sqlite } fails { Error } {
     let found = sql.sqlite.Sqlite.pragma_i64("user_version") catch { e => fail Error.of(e) }
     if found > migrations[migrations.len() - 1].version { fail .Newer(found) }
+    // Every version of worklog sets the version together with its first tables, so at 0 there are normally none.
+    if found == 0 {
+        let foreign = is_foreign() catch { e => fail Error.of(e) }
+        if foreign { fail .Foreign }
+    }
     for migration in migrations {
         if migration.version > found { run(migration) catch { e => fail Error.of(e) } }
     }
+}
+
+/// Whether the database has tables, and none of worklog's.
+priv fn is_foreign() -> bool needs { sql.Db } fails { sql.Error } {
+    let names = sql.column<str>(sql"SELECT name FROM sqlite_master WHERE type = 'table'")?
+    names.retain { name => !name.starts_with("sqlite_") }
+    !names.is_empty() && !names.any({ name => TABLES.any({ own => own == name }) })
 }
 
 priv fn run(migration: Migration) needs { sql.Db } fails { sql.Error } {

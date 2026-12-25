@@ -228,10 +228,13 @@ priv struct AutoAttributionRow {
     event_id: i64
     ticket: str
     reason: str
+    /// The text, because a bad value must not fail the read when a decision by hand goes before this row.
     confidence: str
 }
 
 /// What each event was for, by event id: its last decision, else its automatic row. Events with neither are left out.
+/// It takes more than one read, and outside a transaction another program can write between them. A caller that stores
+/// what it makes of the result must call this inside its transaction.
 pub fn current_attributions() -> Map<i64, worklog.core.Attribution> needs { sql.Db } fails { sql.Error } {
     // The same rows as the view of that name, which Blood's SQLite can't query. It also gives up on a join that
     // compares more than 25 million pairs of rows, so the tables are read one by one.

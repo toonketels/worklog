@@ -308,13 +308,14 @@ priv fn label(key: RowKey, tickets: Map<str, Ticket>) -> str {
     }
 }
 
-/// `text` with a space for each control character and line break. Names come from outside, and must not
-/// break a row in two or send codes to the terminal.
+/// `text` with a space for each control character, line break and mark that turns the direction of the text around it.
+/// Names come from outside, and must not break a row in two, send codes to the terminal or show it in another order.
 pub fn one_line(text: str) -> str {
     let out = ""
     for c in text.chars() {
         let breaks = c < 0x20 || (c >= 0x7f && c < 0xa0) || c == 0x2028 || c == 0x2029
-        out.push_scalar(if breaks { SPACE } else { c })
+        let turns = (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+        out.push_scalar(if breaks || turns { SPACE } else { c })
     }
     out
 }

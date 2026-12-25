@@ -29,7 +29,7 @@ priv fn samples() -> Vec<worklog.core.Line> {
             ],
         },
         worklog.core.Line { spans: [] },
-        worklog.core.Line { spans: [span("e ", .Command), span("✓", .Ok), span("f", .Refused), span("g", .Unknown)] },
+        worklog.core.Line { spans: [span("e ", .Command), span("✓", .Ok)] },
     ]
 }
 
@@ -62,9 +62,7 @@ test "a role has its colour, and every coloured span ends with a reset" {
     for theme in [Theme.Basic, Theme.Full] {
         assert paint([line("x", .Heading)], theme) == "\x1b[1mx\x1b[0m\n"
         assert paint([line("x", .Muted)], theme) == "\x1b[2mx\x1b[0m\n"
-        assert paint([line("x", .Refused)], theme) == "\x1b[31mx\x1b[0m\n"
         assert paint([line("x", .Ok)], theme) == "\x1b[32mx\x1b[0m\n"
-        assert paint([line("x", .Unknown)], theme) == "\x1b[33mx\x1b[0m\n"
         assert paint([line("x", .Command)], theme) == "\x1b[36mx\x1b[0m\n"
     }
 }

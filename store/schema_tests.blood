@@ -62,6 +62,28 @@ test "a database from a newer worklog is refused" {
     }
 }
 
+test "a database with only the tables of another program is refused and stays as it was" {
+    provide { sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)")?
+        assert (try migrate()) is .Err(.Foreign)
+        assert sql.sqlite.Sqlite.pragma_i64("user_version")? == 0
+        assert sql.column<str>(sql"SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")? == ["contacts"]
+    }
+}
+
+test "a table of your own in worklog's database is no reason to refuse it" {
+    // At every version that a worklog has left behind.
+    for last in 1..4 {
+        provide { sql.sqlite.Memory } {
+            for n in 0..last { sql.exec_script(MIGRATIONS[n].script)? }
+            sql.exec_script("PRAGMA user_version = $last")?
+            sql.exec_script("CREATE TABLE notes (text TEXT)")?
+            migrate()?
+            assert sql.sqlite.Sqlite.pragma_i64("user_version")? == 3
+        }
+    }
+}
+
 test "a failed migration leaves schema and version as they were" {
     provide { sql.sqlite.Memory } {
         let broken = [
@@ -114,12 +136,12 @@ test "migrating while another connection writes is refused as busy" {
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("worklog.db")?
         provide { sql.sqlite.Open(path, .{}) } {
-            sql.exec_script("CREATE TABLE held (n INTEGER)")?
+            sql.exec_script("${MIGRATIONS[0].script};PRAGMA user_version = 1")?
             sql.tx_write { mut tx =>
-                tx.exec(sql"INSERT INTO held VALUES (1)")?
+                tx.exec(sql"INSERT INTO tickets (key) VALUES ('PROJ-1')")?
                 assert migrate_at(path)? is .Err(.Busy)
             }?
-            assert sql.scalar<i64>("SELECT COUNT(*) FROM held", [])? == 1
+            assert sql.scalar<i64>("SELECT COUNT(*) FROM tickets", [])? == 1
             migrate()?
         }
     }

@@ -155,6 +155,10 @@ priv const OWNER_ONLY: u32 = 0o600
 /// Creates the file at `path` and its folder for the owner only, when they don't exist: SQLite would let others
 /// read them. Returns the mode for the files that SQLite puts beside it, which is that of the file itself.
 priv fn prepare_database(path: str) -> u32 needs { std.sys.Fs } fails { Fault } {
+    // Blood's SQLite opens no links, and gives no reason.
+    if (try std.sys.Fs.stat(path)) is .Ok(own) && own.kind is .Symlink {
+        fail .Usage { message: "can't use $path as the database: it is a symbolic link; give the path of the file itself" }
+    }
     let found = create_or_find(path) catch { e => fail .Io(e) }
     if found.kind != .File { fail .Usage { message: "can't use $path as the database: it isn't a regular file" } }
     let mode = found.mode.to_u32() & 0o666

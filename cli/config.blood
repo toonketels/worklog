@@ -208,7 +208,7 @@ pub fn Config.matcher(c: Config) -> worklog.core.TicketMatcher fails { Config.Er
         .None => [],
     }
     let missing = error_in(c.path, "tracker.jira.project_keys must be set to recognise tickets, such as [\"PROJ\"]")
-    if keys.any({ key => has_placeholder(key) }) { fail missing }
+    if keys.any({ key => has_placeholder(key) }) { fail unfilled(c.path, "tracker.jira.project_keys") }
     try { worklog.core.TicketMatcher.new(keys)? } catch {
         worklog.core.TicketMatcher.Error.NoKeys => fail missing,
         worklog.core.TicketMatcher.Error.BadKey(_) => fail error_in(

@@ -77,8 +77,6 @@ priv fn role_code(role: worklog.core.Role) -> str {
         .Muted => "2",
         .Command => "36",
         .Ok => "32",
-        .Refused => "31",
-        .Unknown => "33",
     }
 }
 

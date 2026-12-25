@@ -34,10 +34,11 @@ priv fn store_message(e: worklog.store.Error) -> str {
     match e {
         .Newer(found) => "a newer worklog has used the database (version $found); update this one",
         .Busy => BUSY.clone(),
+        .Foreign => "the database belongs to another program: it has tables, but none of worklog's. Use another path",
         .Db(cause) => match cause {
             .Busy | .Timeout => BUSY.clone(),
             .Decode => "the database holds a value that worklog can't read",
-            .Connection => "can't open the database; it must be an SQLite file that you may write to",
+            .Connection => "can't read or write the database; it must be an SQLite file that you may write to, and the disk must not be full",
             _ => "the database doesn't work; it may be damaged, or not made by worklog",
         },
     }
@@ -91,6 +92,8 @@ needs { worklog.core.Sources, worklog.core.Progress, sql.Db, std.sys.Fs } fails 
     let found: Vec<Vec<worklog.core.RawEvent>> = []
     for source in sources {
         let scan = worklog.core.Sources.scan(source.name, options) catch { e => fail .Source(e) }
+        // Here for all sources, because one such event would stop every report, and events are never deleted.
+        scan.events.retain { e => worklog.core.is_plausible(e.at) }
         counts.push(SourceCount { name: source.name.clone(), scanned: scan.events.len(), skipped: scan.skipped.clone() })
         found.push(move scan.events)
     }
