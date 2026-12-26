@@ -1,66 +1,92 @@
 # worklog: Scala and Blood compared
 
-worklog was first written in Scala and then rewritten in Blood. This file compares the two over several rounds, as the Scala version improves.
+worklog was first written in Scala and then rewritten in Blood. Each round compares the two after a change to one or both. The [last table](#all-rounds) has all rounds side by side.
 
-| Round | Scala version | What changed |
-|---|---|---|
-| 1 | Original | Starting point |
-| 2 | With transactions | Database writes are grouped instead of saved row by row |
+## Round 1: the original
 
-GraalVM is planned as a later round, and maybe Scala Native.
+- **Scala:** saved every row to the database on its own. `ingest` and `attribute` also opened a new connection for every row.
+- **Blood:** saves each step in one transaction.
+- **Result:** Blood is 29 to 45 times faster at the real work, mostly because of how Scala wrote to its database.
 
-## Results
+| | Scala | Blood | Blood is |
+|---|---|---|---|
+| Startup (`help`) | 262 ms | 17 ms | 15× faster |
+| `report` | 15.9 s | 0.52 s | 31× faster |
+| `compute` | 21.6 s | 0.48 s | 45× faster |
+| `attribute --all` | 11.6 s | 0.34 s | 34× faster |
+| `ingest`, existing store | 142 s | 5.0 s | 29× faster |
+| `ingest`, empty store | 148 s | 4.8 s | 31× faster |
 
-Middle values. The last column compares Blood with the latest Scala round.
+## Round 2: grouped writes in Scala
 
-| | Scala, round 1 | Scala, round 2 | Blood | Blood against round 2 |
-|---|---|---|---|---|
-| **Size** | | | | |
-| Program file | 24 MB | 24 MB | 8.8 MB | 2.7× smaller |
-| Total, including Java | about 367 MB | about 367 MB | 8.8 MB | about 40× smaller |
-| **Startup** (`help`) | 262 ms | 249 ms | 17 ms | 14× faster |
-| **Speed** | | | | |
-| `report`, May 1 to Dec 22 | 15.9 s | 2.1 s | 0.52 s | 4× faster |
-| `compute` | 21.6 s | 1.6 s | 0.48 s | 3× faster |
-| `attribute --all` | 11.6 s | 1.7 s | 0.34 s | 5× faster |
-| `ingest` into an existing store | 142 s | 46 s | 5.0 s | 9× faster |
-| `ingest` into an empty store | 148 s | 44 s | 4.8 s | 9× faster |
-| **Peak memory** | | | | |
-| `help` | 83 MB | 77 MB | 3.7 MB | 21× less |
-| `report` | 513 MB | 508 MB | 99 MB | 5× less |
-| `compute` | 484 MB | 480 MB | 89 MB | 5× less |
-| `attribute --all` | 435 MB | 304 MB | 73 MB | 4× less |
-| `ingest` into an existing store | 1,763 MB | 1,983 MB | 423 MB | 5× less |
-| `ingest` into an empty store | 1,971 MB | 2,494 MB | 417 MB | 6× less |
+- **Scala:** now saves in transactions, over one connection. `ingest` saves 10,000 rows at a time.
+- **Blood:** unchanged.
+- **Result:** Scala's `report`, `compute` and `attribute` are 7 to 14 times faster than before, and `ingest` 3 times.
 
-## The rounds
+| | Scala | Blood | Blood is |
+|---|---|---|---|
+| Startup (`help`) | 249 ms | 17 ms | 14× faster |
+| `report` | 2.1 s | 0.52 s | 4× faster |
+| `compute` | 1.6 s | 0.48 s | 3× faster |
+| `attribute --all` | 1.7 s | 0.34 s | 5× faster |
+| `ingest`, existing store | 46 s | 5.0 s | 9× faster |
+| `ingest`, empty store | 44 s | 4.8 s | 9× faster |
 
-### Round 1: the original
+## Round 3: the right ticket for each commit
 
-The Scala version saved every row to the database on its own, and SQLite finishes each save on disk before the next one starts. `ingest` and `attribute` also opened a new database connection for every row. `report` was slow for the same reason, because it recalculates and saves all time blocks before it prints.
+- **Both, for accuracy:** a commit used to count for the first folder with a ticket in its name, even when it was made elsewhere. Now its message decides, then the branch it was made on, then the merge history.
+- **Scala, for speed:** reads each git repository once, instead of once for every worktree. Blood already did.
+- **Blood, as a side effect:** holds each commit in memory once instead of once per worktree, so `ingest` takes about half the time and a quarter of the memory.
+- **Result:** Scala's `ingest` is 3 times faster than in round 2. The other steps didn't really change.
 
-The Blood version saves each step in one transaction, so it never had this problem. It was therefore about 30 to 45 times faster at the real work, but much of that came from how the Scala version wrote to its database and not from the language.
+| | Scala | Blood | Blood is |
+|---|---|---|---|
+| Startup (`help`) | 252 ms | 20 ms | 13× faster |
+| `report` | 2.5 s | 0.55 s | 4× faster |
+| `compute` | 1.7 s | 0.52 s | 3× faster |
+| `attribute --all` | 1.7 s | 0.34 s | 5× faster |
+| `ingest`, existing store | 15.0 s | 2.6 s | 6× faster |
+| `ingest`, empty store | 14.4 s | 2.5 s | 6× faster |
 
-### Round 2: grouped database writes
+## Next
 
-**The fix:** `compute` (and so `report`) and `attribute` now save everything in one transaction. `ingest` saves in groups of 10,000 rows. All writes in a transaction share one connection.
+- Scala on GraalVM, and maybe Scala Native.
 
-**The effect:** `report`, `compute` and `attribute` became 7 to 14 times faster, and `ingest` about 3 times. Startup and size stayed the same, as expected. Memory use changed in both directions, and with so few runs that says little.
+## All rounds
 
-The fix also makes the Scala version safer: interrupting `compute` or `attribute --all` no longer leaves half of the results behind.
+Blood didn't change between rounds 1 and 2.
 
-**What remains:** `ingest` has the largest gap. The Scala version goes through about 692,000 git rows to store about 8,600 commits, while the Blood version reads each repository only once. That is the likely reason, but the time hasn't been profiled.
-
-## How it was measured
-
-- **Computer:** Apple M1 Pro with 32 GB of memory, on 2026-12-26. Scala ran as a `scala-cli` assembly on Java 21.0.9 (Zulu), and Blood as a release build of commit `00d7e3b`, made with Blood 0.0.19.
-- **Data:** every version used the same frozen copies of a store with about 28,500 events, a shell history and 2.7 GB of Claude Code sessions. Git repositories were read live.
-- **Same results:** the reports, time blocks and automatic decisions were identical in all versions. The imports differed by at most two events, from commits made while the tests ran.
-- **Number of runs:** `help` ran 20 times. Blood ran 5 times for everything else. Scala ran 3 times, except for `ingest`: once in round 1 and twice in round 2.
+| | Scala 1 | Scala 2 | Scala 3 | Blood 1 and 2 | Blood 3 |
+|---|---|---|---|---|---|
+| **Size** | | | | | |
+| Program file | 24 MB | 24 MB | 24 MB | 8.8 MB | 8.8 MB |
+| Total, including Java | 367 MB | 367 MB | 367 MB | 8.8 MB | 8.8 MB |
+| **Time** | | | | | |
+| `help` | 262 ms | 249 ms | 252 ms | 17 ms | 20 ms |
+| `report` | 15.9 s | 2.1 s | 2.5 s | 0.52 s | 0.55 s |
+| `compute` | 21.6 s | 1.6 s | 1.7 s | 0.48 s | 0.52 s |
+| `attribute --all` | 11.6 s | 1.7 s | 1.7 s | 0.34 s | 0.34 s |
+| `ingest`, existing store | 142 s | 46 s | 15.0 s | 5.0 s | 2.6 s |
+| `ingest`, empty store | 148 s | 44 s | 14.4 s | 4.8 s | 2.5 s |
+| **Peak memory** | | | | | |
+| `help` | 83 MB | 77 MB | 77 MB | 3.7 MB | 3.5 MB |
+| `report` | 513 MB | 508 MB | 489 MB | 99 MB | 126 MB |
+| `compute` | 484 MB | 480 MB | 495 MB | 89 MB | 101 MB |
+| `attribute --all` | 435 MB | 304 MB | 283 MB | 73 MB | 72 MB |
+| `ingest`, existing store | 1,763 MB | 1,983 MB | 2,234 MB | 423 MB | 110 MB |
+| `ingest`, empty store | 1,971 MB | 2,494 MB | 2,076 MB | 417 MB | 106 MB |
 
 ## How to read these numbers
 
-- **Other programs were running.** The computer was busy during all the tests, so small differences mean nothing. Round 1 varied most: `compute` took from 15 to 34 s.
-- **Java's share:** the total for Scala includes a full JDK of 343 MB. If Java is installed anyway, compare only the program files. A smaller Java runtime would also narrow the gap.
-- **Not just the language:** the two programs are also designed differently, so this doesn't show how fast Scala and Blood are in general. Round 2 shows how much one design choice can matter.
-- **Scala's memory use is flexible:** Java takes more memory when the computer has plenty. It might manage with less if a limit is set, which wasn't tried.
+- **Small differences mean nothing:** other programs were running, and a few percent up or down is normal.
+- **Not just the language:** the programs are also designed differently. Rounds 2 and 3 show how much one design choice can matter.
+- **Java's share:** the total includes a full JDK of 343 MB. If Java is installed anyway, compare the program files.
+- **Scala's memory is flexible:** Java takes more when the computer has plenty. A limit wasn't tried.
+
+## How it was measured
+
+- **Computer:** Apple M1 Pro with 32 GB of memory, on 2026-12-26. Java 21.0.9 (Zulu), Blood 0.0.19.
+- **Blood versions:** `00d7e3b` in rounds 1 and 2, `b4d58d5` in round 3.
+- **Data:** the same frozen copies every time: a store with about 28,500 events, a shell history and 2.7 GB of Claude Code sessions. Git repositories were read live, so later runs had a few more commits.
+- **Same results:** within a round, both programs gave the same reports, time blocks and decisions.
+- **Runs:** middle values. `help` ran 20 times and Blood 5 times. Scala ran 3 times, except `ingest`: once in round 1 and twice in round 2.
