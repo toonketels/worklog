@@ -173,6 +173,19 @@ test "the first branch in a file goes for all its events" {
     assert (hidden[0].context.lookup("branch") ?? "none") == "my-app"
 }
 
+test "the result of a tool can name the branch, and a prompt can quote one" {
+    let result = r#"{"type":"tool_result","content":"x"}"#
+    let found = scan_lines([
+        prompt("u1", r#"why does it say {\"type\":\"tool_result\"}?"#),
+        record("u2", "[{\"type\":\"text\",\"text\":\"Current branch: my-app\"},$result]", ""),
+        record("u3", "[$result]", ""),
+        prompt("u4", "x"),
+    ])?
+    assert ids_of(found) == ["s1:u1", "s1:u4"]
+    assert details_of(found) == [r#"why does it say {"type":"tool_result"}?"#, "x"]
+    assert [e.context.lookup("branch") ?? "none" for e in found] == ["my-app", "my-app"]
+}
+
 test "a branch counts in records that are no prompts, but not outside their text" {
     let found = scan_lines([
         r#"{"note":"Current branch: a","message":{"note":"Current branch: b","content":[{"type":"tool_result","content":"Current branch: c"}]}}"#,

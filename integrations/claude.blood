@@ -152,9 +152,12 @@ priv fn add_line(mut session: Session, mut doc: std.json.Doc, line: [u8], folder
 }
 
 /// Whether the record in `line` can be a prompt or name the branch that is still missing. This is much
-/// cheaper than parsing it, and most of a file is neither. `\u00` can hide any of the words.
+/// cheaper than parsing it, and most of a file is neither. `\u00` can hide any of the words. The result of
+/// a tool is no prompt, and quotes in what the user typed are escaped, so they don't look like one.
 priv fn may_matter(line: [u8], branch: Option<str>) -> bool {
-    has(line, b"\"user\"") || (branch is .None && has(line, BRANCH_LABEL)) || has(line, b"\\u00")
+    let hidden = has(line, b"\\u00")
+    if branch is .None && (hidden || has(line, BRANCH_LABEL)) { return true }
+    (hidden || has(line, b"\"user\"")) && !has(line, b"\"type\":\"tool_result\"")
 }
 
 priv fn has(line: [u8], part: [u8]) -> bool {
