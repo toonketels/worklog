@@ -94,14 +94,14 @@ worklog was first written in Scala and then rewritten in Blood. Each round compa
 | | Scala on GraalVM | Scala Native | Blood | Blood against Scala Native |
 |---|---|---|---|---|
 | Startup (`help`) | 7 ms | 4 ms | 3 ms | 1.3× faster |
-| `report` | 0.91 s | 1.1 s | 0.52 s | 2.1× faster |
-| `compute` | 0.78 s | 0.81 s | 0.49 s | 1.7× faster |
-| `attribute --all` | 0.71 s | 0.39 s | 0.32 s | 1.2× faster |
-| `ingest`, existing store | 4.0 s | 2.5 s | 1.3 s | 1.9× faster |
-| `ingest`, empty store | 4.1 s | 2.4 s | 1.2 s | 2.0× faster |
+| `report` | 0.92 s | 1.1 s | 0.52 s | 2.1× faster |
+| `compute` | 0.78 s | 0.80 s | 0.49 s | 1.6× faster |
+| `attribute --all` | 0.70 s | 0.40 s | 0.32 s | 1.2× faster |
+| `ingest`, existing store | 4.0 s | 2.4 s | 1.3 s | 1.9× faster |
+| `ingest`, empty store | 4.0 s | 2.4 s | 1.2 s | 2.0× faster |
 | Program | 54 MB | 9.4 MB | 8.9 MB | about the same |
-| Peak memory, `report` | 135 MB | 790 MB | 104 MB | 8× less |
-| Peak memory, `ingest` | 1,041 MB | 3,253 MB | 148 MB | 22× less |
+| Peak memory, `report` | 133 MB | 790 MB | 104 MB | 8× less |
+| Peak memory, `ingest` | 988 MB | 3,253 MB | 146 MB | 22× less |
 
 ## All rounds
 
@@ -115,9 +115,9 @@ Blood didn't change between rounds 1 and 2, or after round 4. Scala 5 is on Graa
 | **Time** | | | | | | | | | |
 | `help` | 236 ms | 209 ms | 209 ms | 236 ms | 7 ms | 4 ms | 3 ms | 3 ms | 3 ms |
 | `report` | 18.2 s | 2.1 s | 2.1 s | 2.1 s | 0.91 s | 1.1 s | 0.61 s | 0.56 s | 0.59 s |
-| `compute` | 16.1 s | 2.0 s | 1.8 s | 1.7 s | 0.77 s | 0.81 s | 0.52 s | 0.54 s | 0.54 s |
-| `attribute --all` | 9.6 s | 1.6 s | 1.6 s | 1.6 s | 0.70 s | 0.39 s | 0.34 s | 0.39 s | 0.33 s |
-| `ingest`, existing store | 127 s | 43 s | 13.1 s | 3.7 s | 4.0 s | 2.5 s | 4.1 s | 2.5 s | 1.3 s |
+| `compute` | 16.1 s | 2.0 s | 1.8 s | 1.7 s | 0.77 s | 0.80 s | 0.52 s | 0.54 s | 0.54 s |
+| `attribute --all` | 9.6 s | 1.6 s | 1.6 s | 1.6 s | 0.70 s | 0.40 s | 0.34 s | 0.39 s | 0.33 s |
+| `ingest`, existing store | 127 s | 43 s | 13.1 s | 3.7 s | 4.0 s | 2.4 s | 4.1 s | 2.5 s | 1.3 s |
 | `ingest`, empty store | 128 s | 41 s | 12.7 s | 3.4 s | 4.3 s | 2.4 s | 4.1 s | 2.3 s | 1.2 s |
 | **Peak memory** | | | | | | | | | |
 | `help` | 82 MB | 77 MB | 77 MB | 80 MB | 11 MB | 6.5 MB | 3.7 MB | 3.5 MB | 3.6 MB |
@@ -142,5 +142,5 @@ Blood didn't change between rounds 1 and 2, or after round 4. Scala 5 is on Graa
 - **Startup:** timed separately for all versions, 40 runs each, because measuring memory at the same time adds more than 10 ms.
 - **Runs:** middle values of 5 runs. The slow versions ran less often: Scala 1 ran 3 times, and once for `ingest`. Scala 2 ran twice for `ingest`.
 - **Blood versions:** `00d7e3b` in rounds 1 and 2, `b4d58d5` in round 3, `308df30` from round 4 on.
-- **Data:** the same frozen copies every time: a store with about 28,500 events, a shell history and 2.7 GB of Claude Code sessions. Git repositories were read live. In round 6 all versions read the live history and sessions, because Scala Native can't be pointed at copies.
+- **Data:** the same frozen copies every time: a store with about 28,500 events, a shell history and 2.7 GB of Claude Code sessions. Git repositories were read live.
 - **Same results:** within a round, both programs stored the same events, apart from commits made during the first tests, and made the same decisions.
