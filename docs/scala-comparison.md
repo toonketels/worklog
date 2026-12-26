@@ -150,6 +150,7 @@ Blood didn't change between rounds 1 and 2, or between rounds 4 and 6. Scala 5 i
 
 - **Differences below about 15% mean nothing** between two rounds: other programs were running. `report`, `compute` and `attribute` didn't change in Blood, and show how much the numbers move by themselves.
 - **Rounds 5 to 7 were timed later,** when the computer was calmer. Their own tables are the fair comparison, because the other versions in them were timed again.
+- **Scala 1 varies the most.** All versions of round 7 were timed once more, together with Scala 1. Round 7 came out the same within about 3%, but Scala 1 took 28.7 s for `report` instead of 18.2 s, and 25.2 s for `compute` instead of 16.1 s. `report`, `compute`, `attribute` and `ingest` together went from 171 s to 3.7 s by the tables here, and from 183 s to 3.7 s in that second run: 46 to 50 times faster.
 - **Not just the language:** the programs are also designed differently. Most of what Scala gained came from design choices.
 - **Java's share:** in rounds 1 to 4 the total includes a full JDK of 343 MB. If Java is installed anyway, compare the program files.
 - **Scala's memory is flexible:** Java takes more when the computer has plenty. A limit wasn't tried.
