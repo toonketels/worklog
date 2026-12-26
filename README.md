@@ -1,5 +1,9 @@
 # worklog
 
+[![Blood vs. Scala over seven rounds. Importing everything went from 127 s to 1.4 s in Scala and from 4.1 s to 1.3 s in Blood. Blood is 1.1 to 1.8 times faster than the closest Scala build.](docs/blood-vs-scala.png)](docs/scala-comparison.md)
+
+*worklog was first written in Scala. [The comparison](docs/scala-comparison.md) shows how the two versions differ in speed, size and memory.*
+
 worklog estimates how many hours you spent on each ticket. You don't start or stop a timer: it reads the traces your work already leaves, which are your git commits, your Claude Code prompts and your zsh history.
 
 ```console
