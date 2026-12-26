@@ -83,19 +83,22 @@ pub fn missing_paths(sources: Vec<worklog.core.Sources.Info>) -> Vec<(str, str)>
 /// Reads the enabled sources, or just the one called `only`, and stores their events since `from`.
 /// When one of them fails, nothing is stored.
 pub fn run_ingest(c: Config, only: Option<str>, from: worklog.core.Day) -> Vec<SourceCount>
-needs { worklog.core.Sources, worklog.core.Progress, sql.Db, std.sys.Fs } fails { Fault } {
+needs { worklog.core.Sources, worklog.core.Progress, sql.Db, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
     let sources = checked_sources(c, only)?
     let matcher = matcher_for(c)?
     let options = worklog.core.Sources.ScanOptions { from, zone: zone_for(c)?, matcher }
     // Scans can be slow, so they all end before the transaction locks the database.
+    let scans = std.tasks.all_n(sources.len(), std.num.max(sources.len(), 1)) { i =>
+        try worklog.core.Sources.scan(sources[i].name, options)
+    } catch { e => fail .Source(e) }
     let counts: Vec<SourceCount> = []
     let found: Vec<Vec<worklog.core.RawEvent>> = []
-    for source in sources {
-        let scan = worklog.core.Sources.scan(source.name, options) catch { e => fail .Source(e) }
+    for scan in mut scans {
         // Here for all sources, because one such event would stop every report, and events are never deleted.
-        scan.events.retain { e => worklog.core.is_plausible(e.at) }
-        counts.push(SourceCount { name: source.name.clone(), scanned: scan.events.len(), skipped: scan.skipped.clone() })
-        found.push(move scan.events)
+        let events = std.mem.take(mut scan.events)
+        events.retain { e => worklog.core.is_plausible(e.at) }
+        counts.push(SourceCount { name: sources[counts.len()].name.clone(), scanned: events.len(), skipped: scan.skipped.clone() })
+        found.push(move events)
     }
     save_events(sources, found) catch { e => fail .Store(worklog.store.Error.of(e)) }
     counts
@@ -224,7 +227,7 @@ priv fn intervals_of(move judged: Vec<worklog.core.Judged>, c: Config, z: worklo
 
 /// Reads all enabled sources and applies the rules to new events. Returns what both steps return.
 pub fn run_update(c: Config, from: worklog.core.Day) -> (Vec<SourceCount>, u64)
-needs { worklog.core.Sources, worklog.core.Progress, sql.Db, std.sys.Clock, std.sys.Fs } fails { Fault } {
+needs { worklog.core.Sources, worklog.core.Progress, sql.Db, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Fault } {
     let scanned = run_ingest(c, .None, from)?
     let attributed = run_attribute(c, .NewOnly)?
     (scanned, attributed)

@@ -20,8 +20,8 @@ priv const REPOSITORY_VARIABLES: [str; 12] = [
     "GIT_REPLACE_REF_BASE",
 ]
 
-/// How many times git runs at once.
-priv const AT_ONCE: u64 = 4
+/// How many repositories are read at once.
+priv const AT_ONCE: u64 = 8
 
 /// The environment for `FolderGit`: that of this program without the variables that choose a repository.
 pub fn git_environment() -> Vec<str> needs { std.sys.Env } {
@@ -59,7 +59,7 @@ needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, worklog.core.Progress } fa
     let done = std.sync.Mutex.new(0u64)
     let scans = std.tasks.all_n(repositories.len(), AT_ONCE) { n =>
         let commits = try scan_repository(repositories[n], g.author, since, options.matcher)
-        if commits.is_ok() { report(done, repositories[n].len(), total) }
+        if commits.is_ok() { report(GIT, done, repositories[n].len(), total) }
         commits
     }
     let _ = std.sync.Mutex.into_inner(move done)
@@ -112,6 +112,7 @@ needs { std.sys.Fs, std.sys.Process } fails { worklog.core.Sources.Error } {
     for c in checkouts {
         // Settings of one worktree can make git fail there and not in the others.
         let .Some(commits) = commits_in(c.path, author, since)? else { continue }
+        // Also saves reading the whole history of a repository that is only a copy of someone else's.
         if commits.is_empty() { return .Some([]) }
         let merged = merged_branches(history_of(c.path, since)?, m)
         let made: Map<str, Made> = Map.new()
@@ -143,15 +144,6 @@ needs { std.sys.Fs, std.sys.Process } fails { worklog.core.Sources.Error } {
         if node_of(line) is .Some(node) { nodes.push(node.clone()) }
     }
     nodes
-}
-
-/// Reports that `more` folders are done.
-priv fn report(done: std.sync.Mutex<u64>, more: u64, total: u64) needs { worklog.core.Progress } {
-    // Under the lock, so that what is reported only goes up.
-    done.with { mut count =>
-        count += more
-        worklog.core.Progress.step(GIT, count, total)
-    }
 }
 
 /// The repositories at most `max_depth` levels below `roots`, sorted by path. Folders whose name starts with

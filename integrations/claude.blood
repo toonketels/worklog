@@ -49,15 +49,19 @@ priv struct Message {
 /// The prompts in the session files, file by file in path order. `repos` are the names of known
 /// repositories. Without a projects folder there are no prompts.
 pub fn scan_claude(c: ClaudeConfig, repos: Vec<str>, options: worklog.core.Sources.ScanOptions) -> Vec<worklog.core.RawEvent>
-needs { std.sys.Fs, worklog.core.Progress } fails { worklog.core.Sources.Error } {
+needs { std.sys.Fs, std.tasks.Tasks, worklog.core.Progress } fails { worklog.core.Sources.Error } {
     defer worklog.core.Progress.finish(CLAUDE)
     let files = session_files(c.projects_dir)?
-    let found: Vec<worklog.core.RawEvent> = []
-    for i in 0..files.len() {
+    let done = std.sync.Mutex.new(0u64)
+    let prompts = std.tasks.par_map_dynamic(files, 1) { file =>
         // A file can be gone by now, or closed to us. The others still count.
-        found.append_move(prompts_in(files[i], repos, options) ?? [])
-        worklog.core.Progress.step(CLAUDE, i + 1, files.len())
+        let some = prompts_in(file, repos, options) ?? []
+        report(CLAUDE, done, 1, files.len())
+        some
     }
+    let _ = std.sync.Mutex.into_inner(move done)
+    let found: Vec<worklog.core.RawEvent> = []
+    for some in mut prompts { found.append_move(std.mem.take(mut some)) }
     found
 }
 

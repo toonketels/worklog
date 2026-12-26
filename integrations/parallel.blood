@@ -1,0 +1,10 @@
+namespace worklog.integrations
+
+/// Reports that `more` of the `total` parts of `source` are done. `done` counts them for all tasks.
+priv fn report(source: str, done: std.sync.Mutex<u64>, more: u64, total: u64) needs { worklog.core.Progress } {
+    // Under the lock, so that what is reported only goes up.
+    done.with { mut count =>
+        count += more
+        worklog.core.Progress.step(source, count, total)
+    }
+}
