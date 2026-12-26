@@ -1,0 +1,74 @@
+namespace worklog.integrations
+
+priv fn node(id: str, parents: Vec<str>, refs: str, subject: str) -> Node fails { NotFound } {
+    let sep = "\u{1f}"
+    let line = "$id$sep${std.text.join(parents, " ")}$sep$refs$sep$subject"
+    let .Some(n) = node_of(line) else { fail NotFound {} }
+    n
+}
+
+priv fn branches_of(nodes: Vec<Node>) -> Vec<str> fails { worklog.core.TicketMatcher.Error } {
+    let names = merged_branches(nodes, worklog.core.TicketMatcher.new(["PROJ"])?)
+    let lines = ["${entry.0}=${entry.1}" for entry in names.entries()]
+    lines.sort()
+    lines
+}
+
+test "a line of the history has four fields, and only branches count" {
+    let refs = "HEAD -> refs/heads/PROJ-1-a, tag: refs/tags/PROJ-2, refs/remotes/origin/x/y, refs/stash, HEAD"
+    assert node("a", ["b", "c"], refs, "s")? == Node { id: "a", parents: ["b", "c"], branches: ["PROJ-1-a", "x/y"], subject: "s" }
+    assert node("a", [], "", "")? == Node { id: "a", parents: [], branches: [], subject: "" }
+    assert node_of("a\u{1f}b\u{1f}c") is .None
+}
+
+test "merges name the branch they bring in" {
+    for (subject, branch) in [
+        ("Merged in PROJ-1-a (pull request #7)", "PROJ-1-a"),
+        ("Merge branch 'PROJ-1-a' into develop", "PROJ-1-a"),
+        ("Merge remote-tracking branch 'origin/PROJ-1-a'", "origin/PROJ-1-a"),
+        ("Merge pull request #7 from ada/PROJ-1-a", "ada/PROJ-1-a"),
+    ] {
+        assert merged_branch(subject) == .Some(branch.clone())
+    }
+    for subject in ["Merge the lists", "Merged in ", "Merge pull request #7", ""] { assert merged_branch(subject) is .None }
+}
+
+test "a branch names its commits down to the main branch" {
+    let nodes: Vec<Node> = [
+        node("m2", ["m1", "b2"], "refs/heads/main", "Merge branch 'PROJ-1-a'")?,
+        node("b2", ["b1"], "", "x")?,
+        node("b1", ["m1"], "", "x")?,
+        node("m1", ["m0"], "", "x")?,
+        node("m0", [], "", "x")?,
+    ]
+    assert branches_of(nodes)? == ["b1=PROJ-1-a", "b2=PROJ-1-a"]
+}
+
+test "a merge into a ticket's branch belongs to that branch" {
+    let nodes: Vec<Node> = [
+        node("a3", ["a2", "b1"], "", "Merge branch 'PROJ-2-b' into PROJ-1-a")?,
+        node("b1", ["m0"], "", "x")?,
+        node("a2", ["m0"], "", "x")?,
+        node("m0", [], "refs/remotes/origin/develop", "x")?,
+    ]
+    assert branches_of(nodes)? == ["a2=PROJ-1-a", "a3=PROJ-1-a", "b1=PROJ-2-b"]
+}
+
+test "a commit where branches of two tickets end keeps what it had" {
+    let ends = "refs/heads/PROJ-1-a, refs/heads/PROJ-2-b"
+    assert branches_of([node("a", [], ends, "x")?])? == []
+    assert branches_of([node("b", ["a"], "refs/heads/PROJ-3-c", "x")?, node("a", [], ends, "x")?])? == ["a=PROJ-3-c", "b=PROJ-3-c"]
+    assert branches_of([node("a", [], "refs/heads/PROJ-1-a, refs/remotes/origin/PROJ-1-a", "x")?])? == ["a=PROJ-1-a"]
+}
+
+test "only actions that make a commit count" {
+    for action in [
+        "commit: x", "commit (initial): x", "commit (amend): x", "cherry-pick: x", "revert: x", "rebase (pick): x",
+        "rebase -i (squash): x", "merge main: Merge made by the 'ort' strategy.",
+    ] {
+        assert makes_commit(action)
+    }
+    for action in ["checkout: moving from a to b", "rebase (start): checkout main", "merge x: Fast-forward", "reset: moving to HEAD~1", "pull: Fast-forward", ""] {
+        assert !makes_commit(action)
+    }
+}

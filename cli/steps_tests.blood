@@ -50,12 +50,12 @@ priv fn stored_count() -> i64 needs { sql.Db } {
 
 priv fn info(name: str) -> worklog.core.Sources.Info {
     let rules = match name {
-        "git" => worklog.core.Rules { commit_prefix: true, branch_or_repo: true, repo_day: true },
-        "claude" => worklog.core.Rules { branch_or_repo: true, single_mention: true, repo_day: true },
+        "git" => worklog.core.Rules { commit_subject: true, branch: true, repo_day: true },
+        "claude" => worklog.core.Rules { branch: true, repo: true, single_mention: true, repo_day: true },
         _ => worklog.core.Rules {},
     }
     let on_conflict: worklog.core.OnConflict = match name {
-        "git" => .UpgradeRepo,
+        "git" => .RefreshPlacement,
         "claude" => .RefreshDetail,
         _ => .Keep,
     }
@@ -116,10 +116,8 @@ priv fn prepare() needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs } fails { worklo
 }
 
 /// Stores events without a scan.
-priv fn store(source: str, events: Vec<worklog.core.RawEvent>)
-needs { sql.Db } fails { sql.Error, worklog.core.TicketMatcher.Error } {
-    let m = worklog.core.TicketMatcher.new(["PROJ", "OPS"])?
-    sql.tx_write { mut tx => worklog.store.save_events(tx, source, events, .Keep, m) { _ => {} }? }?
+priv fn store(source: str, events: Vec<worklog.core.RawEvent>) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx => worklog.store.save_events(tx, source, events, .Keep) { _ => {} }? }?
 }
 
 priv fn id_of(key: str) -> i64 needs { sql.Db } fails { sql.Error } {
@@ -277,20 +275,14 @@ test "a busy database is told apart from other failures" {
     assert worklog.store.Error.of(sql.Error.Internal) == .Db(.Internal)
 }
 
-test "a commit in two checkouts keeps the repo with a ticket" {
-    let plain = commit_at("a", "2026-07-01T10:00:00Z", "alpha", "x")?
-    let named = commit_at("a", "2026-07-01T10:00:00Z", "PROJ-9-alpha", "x")?
-    let orders: Vec<Vec<worklog.core.RawEvent>> = [[plain.clone(), named.clone()], [named, plain]]
-    for order in orders {
-        provide { std.sys.MemFs, sql.sqlite.Memory, NoteProgress, worklog.core.Sources.Fake(infos(), history([("git", order.clone())]), NOBODY) } {
-            prepare()?
-            for _ in 0..2 {
-                assert run_ingest(settings()?, .Some("git"), day("2026-05-01")?)? == counts([("git", 2)])
-                let stored = worklog.store.all_events()?
-                assert stored.len() == 1
-                assert stored[0].repo == .Some("PROJ-9-alpha")
-            }
-        }
+test "reading a commit again corrects its repo" {
+    let wrong = commit_at("a", "2026-07-01T10:00:00Z", "PROJ-9-alpha", "x")?
+    let right = commit_at("a", "2026-07-01T10:00:00Z", "alpha", "x")?
+    provide { std.sys.MemFs, sql.sqlite.Memory, NoteProgress, worklog.core.Sources.Fake(infos(), history([("git", [right])]), NOBODY) } {
+        prepare()?
+        store("git", [wrong])?
+        assert run_ingest(settings()?, .Some("git"), day("2026-05-01")?)? == counts([("git", 1)])
+        assert [e.repo.clone() for e in worklog.store.all_events()?] == [.Some("alpha")]
     }
 }
 

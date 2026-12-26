@@ -99,14 +99,14 @@ pub fn commands() -> Vec<CommandDoc> {
             modes: [
                 (
                     "default",
-                    "stores each event once, however often it is read. Reading it again can refresh the text and the context of a prompt, and replaces the repository of a commit when only the new name has a ticket in it.",
+                    "stores each event once, however often it is read. Reading it again can refresh the text and the context of a prompt, and corrects the repository and the branch of a commit. A branch that was stored stays when git no longer knows it.",
                 ),
             ],
             related: ["attribute", "compute", "update"],
         },
         CommandDoc {
             name: "attribute",
-            description: "Decides by rules which ticket an event is for. High confidence: a commit message that starts with a ticket (`PROJ-12 ..`), a repository with a ticket in its name, or a prompt from a session on a branch with a ticket in its name. The branch of a commit isn't known. Medium: a prompt that mentions exactly one ticket. Low: a ticket that is the only one decided on that day in the same repository. Shell commands get no automatic decision; they count for the nearest event in their block that has one.",
+            description: "Decides by rules which ticket an event is for. For a commit the first of these counts: a message that starts with a ticket (`PROJ-12 ..` or `feat(PROJ-12): ..`, high confidence), the only ticket in the message (medium), the branch it was made on (high), or the branch it was merged from (medium). A merge counts for the branch it went into, unless that is `main`, `master` or `develop`. For a prompt: the branch or the repository with a ticket in its name (high), or the only ticket it mentions (medium). Low: a ticket that is the only one decided on that day in the same repository. Shell commands get no automatic decision; they count for the nearest event in their block that has one.",
             examples: ["worklog attribute", "worklog attribute --all"],
             effects: [.RebuildAuto],
             modes: [
@@ -356,7 +356,7 @@ priv const LAYERS: [Layer; 6] = [
     Layer {
         table: "events",
         holds: "evidence: commits, prompts and shell commands",
-        lifetime: "never deleted; reading a source again can refresh a prompt's text or a commit's repository",
+        lifetime: "never deleted; reading a source again can refresh a prompt's text, or a commit's repository and branch",
         written_by: "ingest, update",
         read_by: "attribute, update, compute, report, explain, resolve, jira-sync",
     },

@@ -6,14 +6,14 @@ test "every source is listed, in the order results are saved" {
             worklog.core.Sources.Info {
                 name: "git",
                 enabled: false,
-                rules: worklog.core.Rules { commit_prefix: true, branch_or_repo: true, repo_day: true },
-                on_conflict: .UpgradeRepo,
+                rules: worklog.core.Rules { commit_subject: true, branch: true, repo_day: true },
+                on_conflict: .RefreshPlacement,
                 paths: [],
             },
             worklog.core.Sources.Info {
                 name: "claude",
                 enabled: false,
-                rules: worklog.core.Rules { branch_or_repo: true, single_mention: true, repo_day: true },
+                rules: worklog.core.Rules { branch: true, repo: true, single_mention: true, repo_day: true },
                 on_conflict: .RefreshDetail,
                 paths: [],
             },

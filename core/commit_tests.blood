@@ -1,0 +1,14 @@
+namespace worklog.core
+
+test "a merge names the branch it went into" {
+    for (subject, target) in [
+        ("Merge branch 'a' into b", "b"),
+        ("Merge branch 'a into b' into 'c/d'", "c/d"),
+        ("Merge remote-tracking branch 'origin/a' into origin/b", "origin/b"),
+    ] {
+        assert merge_target(subject) == .Some(target.clone())
+    }
+    for subject in ["Merge branch 'a'", "Turn a into b", "Merge the lists into one list", "Merge a into ", ""] {
+        assert merge_target(subject) is .None
+    }
+}

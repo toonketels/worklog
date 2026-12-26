@@ -52,7 +52,7 @@ token_command = ["security", "find-generic-password", "-s", "worklog-jira", "-w"
 
 | Table | Holds | Lifetime | Written by | Read by |
 |---|---|---|---|---|
-| `events` | evidence: commits, prompts and shell commands | never deleted; reading a source again can refresh a prompt's text or a commit's repository | ingest, update | attribute, update, compute, report, explain, resolve, jira-sync |
+| `events` | evidence: commits, prompts and shell commands | never deleted; reading a source again can refresh a prompt's text, or a commit's repository and branch | ingest, update | attribute, update, compute, report, explain, resolve, jira-sync |
 | `auto_attributions` | decisions by the rules | can be made again at any time; `attribute --all` removes and remakes them all | attribute, update | all commands that read events, for events without a decision of yours |
 | `decisions` | your own decisions | permanent; rows are only added, and the last one about an event counts | resolve | all commands that read events, before the automatic decisions |
 | `intervals` | how long each event took and what for | disposable; all are replaced each time | compute, report, explain, resolve | report, explain |
@@ -108,7 +108,7 @@ Reads your git commits, your Claude Code prompts and your zsh history, and store
 - Usage: `worklog ingest [OPTIONS]`
 - `--source <NAME>`: Read only this source: git, claude or zsh; default: every source in the config
 - `--from <DATE>`: First day to read; default: start_date in the config
-- `default`: stores each event once, however often it is read. Reading it again can refresh the text and the context of a prompt, and replaces the repository of a commit when only the new name has a ticket in it.
+- `default`: stores each event once, however often it is read. Reading it again can refresh the text and the context of a prompt, and corrects the repository and the branch of a commit. A branch that was stored stays when git no longer knows it.
 
 ```sh
 worklog ingest
@@ -117,7 +117,7 @@ worklog ingest --source zsh --from 2026-05-04
 
 ### `worklog attribute`
 
-Decides by rules which ticket an event is for. High confidence: a commit message that starts with a ticket (`PROJ-12 ..`), a repository with a ticket in its name, or a prompt from a session on a branch with a ticket in its name. The branch of a commit isn't known. Medium: a prompt that mentions exactly one ticket. Low: a ticket that is the only one decided on that day in the same repository. Shell commands get no automatic decision; they count for the nearest event in their block that has one.
+Decides by rules which ticket an event is for. For a commit the first of these counts: a message that starts with a ticket (`PROJ-12 ..` or `feat(PROJ-12): ..`, high confidence), the only ticket in the message (medium), the branch it was made on (high), or the branch it was merged from (medium). A merge counts for the branch it went into, unless that is `main`, `master` or `develop`. For a prompt: the branch or the repository with a ticket in its name (high), or the only ticket it mentions (medium). Low: a ticket that is the only one decided on that day in the same repository. Shell commands get no automatic decision; they count for the nearest event in their block that has one.
 
 - Effects: rebuild-auto (writes automatic decisions, which can be worked out again at any time)
 - Usage: `worklog attribute [OPTIONS]`

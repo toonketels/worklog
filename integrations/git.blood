@@ -46,41 +46,103 @@ pub layer FolderGit(env: Vec<str>): std.sys.Process needs { std.sys.Process } {
     ..
 }
 
-/// The author's commits on every branch of every repository, repository by repository in path order. Folders in which
-/// git fails are skipped.
+/// The author's commits on every branch, each once, with the folder and the branch it was made on as far as git still
+/// knows. Folders in which git fails are skipped.
 pub fn scan_git(g: GitConfig, options: worklog.core.Sources.ScanOptions) -> worklog.core.Sources.Found
 needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, worklog.core.Progress } fails { worklog.core.Sources.Error } {
     defer worklog.core.Progress.finish(GIT)
     let since = options.zone.since_text(options.from)
-    let repos = discover_repos(g.roots, g.max_depth)
-    worklog.core.Progress.step(GIT, 0, repos.len())
-    let views = std.tasks.all_n(repos.len(), AT_ONCE) { i => try view_of(repos[i]) }?
-    // Of each view the positions of its folders. Git reads only the first.
-    let groups: Map<View, Vec<u64>> = Map.new()
-    for i in 0..repos.len() { groups.push_entry(views[i].clone(), i) }
-    let alike = groups.values_view()
+    let checkouts = [checkout_of(path) for path in discover_repos(g.roots, g.max_depth)]
+    let total = checkouts.len()
+    worklog.core.Progress.step(GIT, 0, total)
+    let repositories = by_repository(checkouts)
     let done = std.sync.Mutex.new(0u64)
-    let logs = std.tasks.all_n(alike.len(), AT_ONCE) { n =>
-        let commits = try commits_in(repos[alike[n][0]], g.author, since)
-        if commits.is_ok() { report(done, alike[n].len(), repos.len()) }
+    let scans = std.tasks.all_n(repositories.len(), AT_ONCE) { n =>
+        let commits = try scan_repository(repositories[n], g.author, since, options.matcher)
+        if commits.is_ok() { report(done, repositories[n].len(), total) }
         commits
     }
     let _ = std.sync.Mutex.into_inner(move done)
-    let log_of: Vec<u64> = [0 for _ in repos]
-    for n in 0..alike.len() {
-        for i in alike[n] { log_of[i] = n }
-    }
-    let read = logs?
+    let read = scans?
     let found = worklog.core.Sources.Found { events: [], skipped: [] }
-    for i in 0..repos.len() {
-        let .Some(commits) = read[log_of[i]] else {
-            found.skipped.push(repos[i].clone())
+    let positions: Map<str, u64> = Map.new()
+    for n in 0..repositories.len() {
+        let .Some(commits) = read[n] else {
+            for c in repositories[n] { found.skipped.push(c.path.clone()) }
             continue
         }
-        let repo = (try std.path.file_name(repos[i])).ok()
-        for commit in commits { found.events.push(worklog.core.RawEvent { repo: repo.clone(), ..commit.clone() }) }
+        // Clones share commits. The one that knows the most about a commit counts.
+        for commit in commits {
+            if positions.lookup(commit.external_id) is .Some(at) {
+                if knows_more(commit, found.events[at]) { found.events[at] = commit.clone() }
+            } else {
+                positions.insert(commit.external_id.clone(), found.events.len())
+                found.events.push(commit.clone())
+            }
+        }
     }
     found
+}
+
+/// The folders of each repository, its main folder first. A repository has one history, however many worktrees.
+priv fn by_repository(checkouts: Vec<Checkout>) -> Vec<Vec<Checkout>> {
+    let groups: Map<str, Vec<Checkout>> = Map.new()
+    for c in checkouts { groups.push_entry(c.common_dir.clone(), c.clone()) }
+    let sorted: Vec<Vec<Checkout>> = []
+    for group in groups.values_view() {
+        let main = [c.clone() for c in group if is_main(c)]
+        main.append_move([c.clone() for c in group if !is_main(c)])
+        sorted.push(move main)
+    }
+    sorted
+}
+
+/// Whether `a` says more than `b` about where the same commit was made. The name of the repo settles a draw.
+priv fn knows_more(a: worklog.core.RawEvent, b: worklog.core.RawEvent) -> bool {
+    let a_branch = a.context.contains("branch")
+    if a_branch != b.context.contains("branch") { return a_branch }
+    if a.context.is_empty() != b.context.is_empty() { return b.context.is_empty() }
+    (a.repo ?? "").cmp(b.repo ?? "") == .Less
+}
+
+/// The commits of `author` in the repository with these folders. `.None` when git fails in all of them.
+priv fn scan_repository(checkouts: Vec<Checkout>, author: str, since: str, m: worklog.core.TicketMatcher)
+    -> Option<Vec<worklog.core.RawEvent>>
+needs { std.sys.Fs, std.sys.Process } fails { worklog.core.Sources.Error } {
+    for c in checkouts {
+        // Settings of one worktree can make git fail there and not in the others.
+        let .Some(commits) = commits_in(c.path, author, since)? else { continue }
+        if commits.is_empty() { return .Some([]) }
+        let merged = merged_branches(history_of(c.path, since)?, m)
+        let made: Map<str, Made> = Map.new()
+        for folder in checkouts { add_made(folder, mut made) }
+        let name = (try std.path.file_name(checkouts[0].path)).ok()
+        for commit in mut commits {
+            commit.repo = name.clone()
+            if made.get_view(commit.external_id) is .Some(at) {
+                commit.repo = .Some(at.folder.clone())
+                if at.branch is .Some(branch) { commit.context.insert("branch", branch.clone()) }
+            }
+            if merged.lookup(commit.external_id) is .Some(branch) {
+                commit.context.insert("merged-branch", branch.clone())
+            }
+        }
+        return .Some(commits)
+    }
+    .None
+}
+
+/// Every author's commits since `since`, children before parents. Empty when git fails.
+priv fn history_of(repo: str, since: str) -> Vec<Node>
+needs { std.sys.Fs, std.sys.Process } fails { worklog.core.Sources.Error } {
+    let format = "--format=%H%x1f%P%x1f%D%x1f%s"
+    let output = run_git(repo, ["log", "--all", "--topo-order", "--decorate=full", "--since=$since", format])?
+    if !(output.status is .Code(0)) { return [] }
+    let nodes: Vec<Node> = []
+    for line in lines_of(output.stdout) {
+        if node_of(line) is .Some(node) { nodes.push(node.clone()) }
+    }
+    nodes
 }
 
 /// Reports that `more` folders are done.
@@ -90,43 +152,6 @@ priv fn report(done: std.sync.Mutex<u64>, more: u64, total: u64) needs { worklog
         count += more
         worklog.core.Progress.step(GIT, count, total)
     }
-}
-
-/// What decides which commits `git log --all` prints in a folder, and in which order. Most worktrees of a
-/// repository have the same view of it.
-@derive(Eq, Hash)
-priv struct View {
-    /// The common repository and a HEAD that is on no branch, or the folder itself when it shares nothing.
-    refs: str
-    /// All settings: a worktree can have its own, and a bad value anywhere can stop `git log`.
-    settings: str
-    /// Other names for authors.
-    mailmap: Option<Vec<u8>>
-}
-
-priv fn view_of(repo: str) -> View needs { std.sys.Fs, std.sys.Process } fails { worklog.core.Sources.Error } {
-    let own = View { refs: repo.clone(), settings: "", mailmap: .None }
-    // Without worktrees there is nothing to share, and starting git takes longer than looking.
-    if (try std.sys.Fs.list(std.path.join(repo, ".git"))) is .Ok(entries) {
-        if !entries.any({ e => e.name == "worktrees" }) { return own }
-    }
-    let refs = run_git(repo, [
-        "rev-parse", "--path-format=absolute", "--git-common-dir", "--is-bare-repository",
-        // The refs that a worktree doesn't share. HEAD comes last: its commit, and its branch or `HEAD`.
-        "--glob=refs/bisect", "--glob=refs/worktree", "--glob=refs/rewritten", "HEAD", "--symbolic-full-name", "HEAD",
-    ])?
-    let lines = lines_of(refs.stdout)
-    // Also when git fails, is too old for these options, or finds refs of the worktree's own.
-    if !(refs.status is .Code(0)) || lines.len() != 4 { return own }
-    // `--all` covers the branches, and the HEADs of all worktrees, but the folder's own HEAD comes first.
-    if lines[3].starts_with("refs/") { lines.truncate(2) } else if lines[3] != "HEAD" { return own }
-    let settings = run_git(repo, ["config", "--list"])?.stdout.clone()
-    // Such a setting can point into the folder.
-    if settings.contains("mailmap.") { return own }
-    let mailmap = std.path.join(repo, ".mailmap")
-    // Git ignores one that is a link.
-    if (try std.sys.Fs.stat(mailmap)) is .Ok(found) && found.kind is .Symlink { return own }
-    View { refs: std.text.join(lines, "\n"), settings, mailmap: (try std.sys.Fs.read(mailmap)).ok() }
 }
 
 /// The repositories at most `max_depth` levels below `roots`, sorted by path. Folders whose name starts with
@@ -165,7 +190,7 @@ needs { std.sys.Fs, std.sys.Process } fails { worklog.core.Sources.Error } {
     if !(output.status is .Code(0)) { return .None }
     let commits: Vec<worklog.core.RawEvent> = []
     for line in lines_of(output.stdout) {
-        if commit_of(line, repo) is .Some(commit) { commits.push(commit.clone()) }
+        if commit_of(line) is .Some(commit) { commits.push(commit.clone()) }
     }
     .Some(commits)
 }
@@ -189,7 +214,7 @@ needs { std.sys.Fs, std.sys.Process } fails { worklog.core.Sources.Error } {
 }
 
 /// Reads a line of `git log`: an id, a time and a subject, which is missing when the commit has none.
-priv fn commit_of(line: str, repo: str) -> Option<worklog.core.RawEvent> {
+priv fn commit_of(line: str) -> Option<worklog.core.RawEvent> {
     let fields = line.split("\u{1f}")
     // Empty fields at the end don't count.
     while fields.len() > 0 && fields[fields.len() - 1].is_empty() { fields.truncate(fields.len() - 1) }
@@ -198,7 +223,7 @@ priv fn commit_of(line: str, repo: str) -> Option<worklog.core.RawEvent> {
     .Some(worklog.core.RawEvent {
         external_id: fields[0].clone(),
         at,
-        repo: (try std.path.file_name(repo)).ok(),
+        repo: .None,
         kind: "commit",
         detail: if fields.len() == 3 { fields[2].clone() } else { "" },
         context: Map.new(),

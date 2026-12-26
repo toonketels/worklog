@@ -1,0 +1,30 @@
+namespace worklog.core
+
+/// The names of a main branch. Its own commits belong to no ticket's branch.
+priv const MAIN_BRANCHES: [str; 3] = ["develop", "main", "master"]
+
+/// Whether `branch`, without the name of a remote, is where finished work goes.
+pub fn is_main_branch(branch: str) -> bool {
+    MAIN_BRANCHES.any({ name => name == branch })
+}
+
+/// The branch that a merge went into, when its subject says so: `Merge branch 'a' into b`.
+pub fn merge_target(subject: str) -> Option<str> {
+    if !subject.starts_with("Merge") { return .None }
+    let parts = (try std.text.rsplit_once(subject, " into ")).ok()?
+    let branch = parts.after.replace("'", "")
+    if branch.is_empty() || branch.contains(" ") { return .None }
+    .Some(branch)
+}
+
+/// The one ticket that the subject of a commit names. A merge is work on the branch it went into, unless that is a
+/// main branch.
+priv fn subject_ticket(subject: str, m: TicketMatcher) -> Option<str> {
+    if merge_target(subject) is .Some(target) {
+        let name = (try std.text.strip_prefix(target, "origin/")).ok() ?? target.clone()
+        if !is_main_branch(name) { return m.find_first(target) }
+    }
+    let tickets = m.find_all(subject)
+    if tickets.len() != 1 { return .None }
+    .Some(tickets[0].clone())
+}

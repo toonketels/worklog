@@ -8,8 +8,8 @@ needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, worklog.core.Progress } {
             worklog.core.Sources.Info {
                 name: GIT.clone(),
                 enabled: git.is_some(),
-                rules: worklog.core.Rules { commit_prefix: true, branch_or_repo: true, repo_day: true },
-                on_conflict: .UpgradeRepo,
+                rules: worklog.core.Rules { commit_subject: true, branch: true, repo_day: true },
+                on_conflict: .RefreshPlacement,
                 paths: match git {
                     .Some(g) => g.roots.clone(),
                     .None => [],
@@ -18,7 +18,7 @@ needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, worklog.core.Progress } {
             worklog.core.Sources.Info {
                 name: CLAUDE.clone(),
                 enabled: claude.is_some(),
-                rules: worklog.core.Rules { branch_or_repo: true, single_mention: true, repo_day: true },
+                rules: worklog.core.Rules { branch: true, repo: true, single_mention: true, repo_day: true },
                 on_conflict: .RefreshDetail,
                 paths: match claude {
                     .Some(c) => [c.projects_dir.clone()],

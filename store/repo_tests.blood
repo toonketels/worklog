@@ -4,10 +4,6 @@ priv fn instant(s: str) -> std.time.Timestamp fails { std.Malformed } {
     worklog.core.parse_ts(s)?
 }
 
-priv fn matcher() -> worklog.core.TicketMatcher fails { worklog.core.TicketMatcher.Error } {
-    worklog.core.TicketMatcher.new(["PROJ"])?
-}
-
 /// A commit in `repo`.
 priv fn commit(id: str, repo: str) -> worklog.core.RawEvent fails { std.Malformed } {
     worklog.core.RawEvent {
@@ -24,13 +20,12 @@ priv fn save(
     source: str,
     e: worklog.core.RawEvent,
     how: worklog.core.OnConflict,
-) needs { sql.Db } fails { sql.Error, worklog.core.TicketMatcher.Error } {
-    let m = matcher()?
-    sql.tx_write { mut tx => save_event(tx, source, e, how, m)? }?
+) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write { mut tx => save_event(tx, source, e, how)? }?
 }
 
 /// Saves the commit `id` and returns its row id.
-priv fn saved(id: str) -> i64 needs { sql.Db } fails { sql.Error, std.Malformed, worklog.core.TicketMatcher.Error } {
+priv fn saved(id: str) -> i64 needs { sql.Db } fails { sql.Error, std.Malformed } {
     save("git", commit(id, "alpha")?, .Keep)?
     let key = "git:$id"
     sql"SELECT id FROM events WHERE natural_key = $key".scalar<i64>()?
@@ -64,105 +59,53 @@ test "Keep ignores an event that is already stored" {
     }
 }
 
-test "UpgradeRepo replaces only a repo without a ticket by one with a ticket" {
+test "RefreshPlacement takes the newer repo and context, but never forgets a branch" {
     provide { sql.sqlite.Memory } {
         migrate()?
-        for (repo, stored) in [
-            ("alpha", "alpha"),
-            ("my-app", "alpha"),
-            ("alpha-proj_12_login", "alpha-proj_12_login"),
-            ("alpha-2", "alpha-proj_12_login"),
-            ("alpha-proj_99_x", "alpha-proj_12_login"),
-        ] {
-            let e = worklog.core.RawEvent { detail: "from $repo", ..commit("abc", repo)? }
-            save("git", e, .UpgradeRepo)?
-            let events = all_events()?
-            assert events.len() == 1
-            assert events[0].repo == .Some(stored.clone())
-            assert events[0].detail == "from alpha"
+        let steps: Vec<(str, Vec<(str, str)>, str, Vec<(str, str)>)> = [
+            ("alpha-proj_1", [], "alpha-proj_1", []),
+            // A wrong name is corrected, also by one without a ticket.
+            ("alpha", [], "alpha", []),
+            ("tree", [("branch", "PROJ-2-x")], "tree", [("branch", "PROJ-2-x")]),
+            // Git forgot where the commit was made.
+            ("alpha", [("merged-branch", "PROJ-3-y")], "tree", [("branch", "PROJ-2-x"), ("merged-branch", "PROJ-3-y")]),
+            ("other", [("branch", "main")], "other", [("branch", "main"), ("merged-branch", "PROJ-3-y")]),
+        ]
+        for (repo, reported, stored_repo, stored) in steps {
+            let e = worklog.core.RawEvent { detail: "from $repo", context: context(reported), ..commit("abc", repo)? }
+            // The second time changes nothing.
+            for _ in 0..2 {
+                save("git", e, .RefreshPlacement)?
+                let events = all_events()?
+                assert events.len() == 1
+                assert events[0].repo == .Some(stored_repo.clone())
+                assert events[0].context == context(stored)
+                assert events[0].detail == "from alpha-proj_1"
+            }
         }
     }
 }
 
-test "UpgradeRepo fills in a missing repo, and never removes one" {
+test "RefreshPlacement fills in a missing repo, and never removes one" {
     provide { sql.sqlite.Memory } {
         migrate()?
         let bare = worklog.core.RawEvent { repo: .None, ..commit("abc", "")? }
-        save("git", bare, .UpgradeRepo)?
-        save("git", commit("abc", "alpha")?, .UpgradeRepo)?
+        save("git", bare, .RefreshPlacement)?
         assert all_events()?[0].repo == .None
-        save("git", commit("abc", "alpha-proj_1")?, .UpgradeRepo)?
-        save("git", bare, .UpgradeRepo)?
-        assert all_events()?[0].repo == .Some("alpha-proj_1")
+        save("git", commit("abc", "alpha")?, .RefreshPlacement)?
+        save("git", bare, .RefreshPlacement)?
+        assert all_events()?[0].repo == .Some("alpha")
     }
 }
 
-/// The events of `source` in the order of their ids.
-priv fn rows_of(source: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
-    sql.column<str>(sql"""
-        SELECT substr(natural_key, length(source) + 2) || ' ' || quote(repo) || ' ' || detail
-        FROM events WHERE source = $source ORDER BY id
-        """)?
-}
-
-test "events saved together are stored as when saved one by one" {
-    let repos: Vec<Option<str>> = [.None, .Some("alpha"), .Some("my-app"), .Some("proj_7"), .Some("PROJ-9")]
-    let m = matcher()?
-    for how in [worklog.core.OnConflict.Keep, .UpgradeRepo, .RefreshDetail] {
-        for is_stored in [false, true] {
-            provide { sql.sqlite.Memory } {
-                migrate()?
-                // Each event is reported three times: a commit for every order of repos.
-                let events: Vec<worklog.core.RawEvent> = []
-                for round in 0..3 {
-                    for n in 0..125 {
-                        let repo = [n % 5, n / 5 % 5, n / 25][round]
-                        events.push(worklog.core.RawEvent {
-                            repo: repos[repo].clone(), detail: "x$round", ..commit("c$n", "")?
-                        })
-                    }
-                }
-                // What is stored already is the first report, so the others meet it in the database.
-                let first: u64 = if is_stored { 125 } else { 0 }
-                for i in 0..first {
-                    save("one", events[i], how)?
-                    save("all", events[i], how)?
-                }
-                let rest = events.slice(first, events.len())
-                for e in rest { save("one", e, how)? }
-                let heard: Vec<u64> = []
-                sql.tx_write { mut tx => save_events(tx, "all", rest, how, m) { done => heard.push(done) }? }?
-                assert heard == [n + 1 for n in 0..rest.len()]
-                let expected = rows_of("one")?
-                assert expected.len() == 125
-                assert rows_of("all")? == expected
-            }
-        }
-    }
-}
-
-test "a repo with a ticket replaces one without, new or stored" {
-    let m = matcher()?
-    let cases: Vec<(Vec<str>, str)> = [
-        (["alpha", "proj_7"], "proj_7"),
-        (["proj_7", "PROJ-9"], "proj_7"),
-        (["proj_7", "alpha"], "proj_7"),
-        (["alpha", "my-app"], "alpha"),
-        (["alpha", "my-app", "PROJ-9", "proj_7"], "PROJ-9"),
-    ]
-    for (reported, expected) in cases {
-        let events = [commit("abc", repo)? for repo in reported]
-        // How many of the reports are in the database before the others come.
-        for stored in 0..reported.len() {
-            provide { sql.sqlite.Memory } {
-                migrate()?
-                sql.tx_write { mut tx =>
-                    save_events(tx, "git", events.slice(0, stored), .UpgradeRepo, m) { _ => {} }?
-                    save_events(tx, "git", events.slice(stored, events.len()), .UpgradeRepo, m) { _ => {} }?
-                }?
-                assert [e.repo.clone() ?? "" for e in all_events()?] == [expected.clone()]
-            }
-        }
+test "events saved together are saved in order, and each is reported" {
+    provide { sql.sqlite.Memory } {
+        migrate()?
+        let events: Vec<worklog.core.RawEvent> = [commit("a", "one")?, commit("b", "one")?, commit("a", "two")?]
+        let heard: Vec<u64> = []
+        sql.tx_write { mut tx => save_events(tx, "git", events, .RefreshPlacement) { done => heard.push(done) }? }?
+        assert heard == [1, 2, 3]
+        assert [e.repo.clone() ?? "" for e in all_events()?] == ["two", "one"]
     }
 }
 
@@ -399,11 +342,10 @@ test "many decisions can be read" {
     provide { sql.sqlite.Memory } {
         migrate()?
         let at = instant("2026-07-01T10:00:00Z")?
-        let m = matcher()?
         // Blood's SQLite gives up on a join that compares more than 25 million pairs of rows, which is 5,000 by 5,000.
         sql.tx_write { mut tx =>
             for id in 1..5_002 {
-                save_event(tx, "git", commit("$id", "alpha")?, .Keep, m)?
+                save_event(tx, "git", commit("$id", "alpha")?, .Keep)?
                 append_decision(tx, id.to_i64(), .Other, "", at)?
             }
         }?
@@ -416,10 +358,9 @@ test "more events can be read than Blood's SQLite can sort" {
         migrate()?
         // 135 MB in few rows, which is quick to write.
         let long = std.text.repeat("x", 1_000_000)
-        let m = matcher()?
         sql.tx_write { mut tx =>
             for n in 0..135 {
-                save_event(tx, "git", worklog.core.RawEvent { detail: long.clone(), ..commit("$n", "alpha")? }, .Keep, m)?
+                save_event(tx, "git", worklog.core.RawEvent { detail: long.clone(), ..commit("$n", "alpha")? }, .Keep)?
             }
         }?
         assert all_events()?.len() == 135

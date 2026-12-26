@@ -54,12 +54,24 @@ pub fn TicketMatcher.find_all(m: TicketMatcher, text: str) -> Vec<str> {
     tickets
 }
 
-/// The ticket that a commit subject starts with, only when written exactly as `KEY-digits`.
+/// The ticket that a commit subject starts with, also in a scope as in `feat(KEY-1): x`. Only when written exactly as
+/// `KEY-digits`.
 pub fn TicketMatcher.commit_prefix(m: TicketMatcher, subject: str) -> Option<str> {
-    let .Some(found) = match_at(m, subject, 0) else { return .None }
+    let at = scope_start(subject)
+    let .Some(found) = match_at(m, subject, at) else { return .None }
     // The ticket is in its canonical form, so this holds only for an upper-case key and `-`.
-    if !subject.starts_with(found.ticket) { return .None }
+    if subject[at..found.end] != found.ticket { return .None }
     .Some(found.ticket.clone())
+}
+
+/// The byte after the `(` in `word(`, or 0 when `subject` doesn't start like that.
+priv fn scope_start(subject: str) -> u64 {
+    for i in 0..subject.len() {
+        let b = subject.byte(i)
+        if b == '(' && i > 0 { return i + 1 }
+        if !(std.text.is_ascii_alnum(b) || b == '_') { return 0 }
+    }
+    0
 }
 
 /// `raw` as `KEY-digits`, from the first ticket in it. Text without one is only upper-cased.

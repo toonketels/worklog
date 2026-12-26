@@ -97,7 +97,7 @@ needs { worklog.core.Sources, worklog.core.Progress, sql.Db, std.sys.Fs } fails 
         counts.push(SourceCount { name: source.name.clone(), scanned: scan.events.len(), skipped: scan.skipped.clone() })
         found.push(move scan.events)
     }
-    save_events(sources, found, options.matcher) catch { e => fail .Store(worklog.store.Error.of(e)) }
+    save_events(sources, found) catch { e => fail .Store(worklog.store.Error.of(e)) }
     counts
 }
 
@@ -126,7 +126,6 @@ needs { worklog.core.Sources } fails { Fault } {
 priv fn save_events(
     sources: Vec<worklog.core.Sources.Info>,
     found: Vec<Vec<worklog.core.RawEvent>>,
-    m: worklog.core.TicketMatcher,
 ) needs { worklog.core.Progress, sql.Db } fails { sql.Error } {
     let total: u64 = 0
     for events in found { total += events.len() }
@@ -135,7 +134,7 @@ priv fn save_events(
     sql.tx_write { mut tx =>
         let done: u64 = 0
         for i in 0..sources.len() {
-            worklog.store.save_events(tx, sources[i].name, found[i], sources[i].on_conflict, m) { n =>
+            worklog.store.save_events(tx, sources[i].name, found[i], sources[i].on_conflict) { n =>
                 worklog.core.Progress.step(SAVING, done + n, total)
             }?
             done += found[i].len()

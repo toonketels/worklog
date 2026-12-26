@@ -299,7 +299,7 @@ test "completion after help offers every command and topic" {
 
 test "the pages say what the rules and the sources really do" {
     let attribute = doc_of("attribute")
-    assert attribute.description.contains("The branch of a commit isn't known")
+    assert attribute.description.contains("the branch it was made on (high)")
     assert attribute.modes.any({ mode => mode.0 == "--all" && mode.1.contains("run `worklog ingest` first") })
     assert doc_of("ingest").description.contains("When a whole source can't be read, nothing is stored")
     assert doc_of("update").description.contains("every event without a decision")

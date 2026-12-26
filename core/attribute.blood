@@ -48,33 +48,27 @@ pub fn repo_day_rows(
 
 /// The first rule that applies, from the most telling to the least.
 priv fn direct_row(e: Event, rules: Rules, m: TicketMatcher) -> Option<AutoRow> {
-    if rules.commit_prefix && e.kind == "commit" {
-        if m.commit_prefix(e.detail) is .Some(ticket) {
-            return .Some(sure_row(e.id, ticket.clone(), "commit-prefix"))
+    if rules.commit_subject && e.kind == "commit" {
+        if m.commit_prefix(e.detail) is .Some(ticket) { return .Some(row_for(e, ticket, "commit-prefix", .High)) }
+        if subject_ticket(e.detail, m) is .Some(ticket) { return .Some(row_for(e, ticket, "commit-subject", .Med)) }
+    }
+    if rules.branch {
+        for (name, confidence) in [("branch", Confidence.High), ("merged-branch", Confidence.Med)] {
+            let .Some(branch) = e.context.get_view(name) else { continue }
+            if m.find_first(branch) is .Some(ticket) { return .Some(row_for(e, ticket, "$name:$branch", confidence)) }
         }
     }
-    if rules.branch_or_repo {
-        if e.context.get_view("branch") is .Some(branch) {
-            if m.find_first(branch) is .Some(ticket) {
-                return .Some(sure_row(e.id, ticket.clone(), "branch:$branch"))
-            }
-        }
-        if e.repo is .Some(repo) {
-            if m.find_first(repo) is .Some(ticket) {
-                return .Some(sure_row(e.id, ticket.clone(), "repo:$repo"))
-            }
-        }
+    if rules.repo && e.repo is .Some(repo) {
+        if m.find_first(repo) is .Some(ticket) { return .Some(row_for(e, ticket, "repo:$repo", .High)) }
     }
     if rules.single_mention {
-        if only_mention(e) is .Some(ticket) {
-            return .Some(AutoRow { event_id: e.id, ticket: ticket.clone(), reason: "mentions", confidence: .Med })
-        }
+        if only_mention(e) is .Some(ticket) { return .Some(row_for(e, ticket, "mentions", .Med)) }
     }
     .None
 }
 
-priv fn sure_row(event_id: i64, move ticket: str, move reason: str) -> AutoRow {
-    AutoRow { event_id, ticket, reason, confidence: .High }
+priv fn row_for(e: Event, ticket: str, reason: str, confidence: Confidence) -> AutoRow {
+    AutoRow { event_id: e.id, ticket: ticket.clone(), reason: reason.clone(), confidence }
 }
 
 /// The ticket in the event's mentions, when there is exactly one. The source wrote them as keys.

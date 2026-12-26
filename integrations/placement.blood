@@ -1,0 +1,214 @@
+namespace worklog.integrations
+
+/// A folder with a working copy: the main one of a repository, a linked worktree, or a clone.
+@derive(Eq, Show)
+priv struct Checkout {
+    path: str
+    /// Where git keeps what belongs to this folder only.
+    git_dir: str
+    /// Where git keeps what all worktrees share. The same as `git_dir` for a main folder.
+    common_dir: str
+}
+
+priv fn is_main(c: Checkout) -> bool { c.git_dir == c.common_dir }
+
+/// Reads the files with which git links its folders, because that is much faster than starting git.
+priv fn checkout_of(path: str) -> Checkout needs { std.sys.Fs } {
+    let marker = std.path.join(path, ".git")
+    let git_dir = pointer(marker, "gitdir:", path) ?? marker
+    let common_dir = pointer(std.path.join(git_dir, "commondir"), "", git_dir) ?? git_dir.clone()
+    Checkout { path: path.clone(), git_dir, common_dir }
+}
+
+/// The path after `prefix` in `file`, seen from `folder`.
+priv fn pointer(file: str, prefix: str, folder: str) -> Option<str> needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(file)).ok()?
+    let path = (try std.text.strip_prefix(text, prefix)).ok()?.trim()
+    if path.is_empty() { return .None }
+    .Some(std.path.normalize(if path.starts_with("/") { path } else { std.path.join(folder, path) }))
+}
+
+/// Where a commit was made.
+@derive(Eq, Show)
+priv struct Made {
+    /// The name of the folder.
+    folder: str
+    /// `.None` when the folder was on no branch.
+    branch: Option<str>
+}
+
+/// A line of the log that git keeps of what a folder had checked out.
+priv struct Move {
+    id: str
+    action: str
+}
+
+/// Adds the commits made in `c` by id, from git's log of that folder. Git clears old lines, so old commits are missing.
+/// Seeing a commit in a folder says nothing by itself: every worktree shows every commit of the repository.
+priv fn add_made(c: Checkout, mut made: Map<str, Made>) needs { std.sys.Fs } {
+    let .Ok(bytes) = (try std.sys.Fs.read(std.path.join(c.git_dir, "logs/HEAD"))) else { return }
+    let .Ok(folder) = (try std.path.file_name(c.path)) else { return }
+    let moves: Vec<Move> = []
+    for line in std.text.from_utf8_lossy(bytes).split("\n") {
+        let .Ok(parts) = (try std.text.split_once(line, "\t")) else { continue }
+        let ids = parts.before.split(" ")
+        if ids.len() > 1 { moves.push(Move { id: ids[1].clone(), action: parts.after.clone() }) }
+    }
+    let branch = first_branch(moves)
+    if branch is .None { branch = current_branch(c) }
+    for m in moves {
+        if switch_of(m.action) is .Some(switch) { branch = .Some(switch.after.clone()) }
+        if !makes_commit(m.action) { continue }
+        let on_branch = branch is .Some(name) && !is_commit(name)
+        made.insert(m.id.clone(), Made { folder: folder.clone(), branch: if on_branch { branch.clone() } else { .None } })
+    }
+}
+
+/// The branch before the first switch.
+priv fn first_branch(moves: Vec<Move>) -> Option<str> {
+    for m in moves {
+        if switch_of(m.action) is .Some(switch) { return .Some(switch.before.clone()) }
+    }
+    .None
+}
+
+priv fn current_branch(c: Checkout) -> Option<str> needs { std.sys.Fs } {
+    let head = (try std.sys.Fs.read_text(std.path.join(c.git_dir, "HEAD"))).ok()?
+    (try std.text.strip_prefix(head.trim(), "ref: refs/heads/")).ok()
+}
+
+/// The branches before and after an action that changes the branch: another one, or another name for it.
+priv fn switch_of(action: str) -> Option<std.text.Pair> {
+    if (try std.text.strip_prefix(action, "checkout: moving from ")) is .Ok(names) {
+        return (try std.text.split_once(names, " to ")).ok()
+    }
+    let names = (try std.text.strip_prefix(action, "Branch: renamed refs/heads/")).ok()?
+    (try std.text.split_once(names, " to refs/heads/")).ok()
+}
+
+/// Whether the action made a commit, and didn't only move to one.
+priv fn makes_commit(action: str) -> bool {
+    for verb in ["commit", "cherry-pick", "revert"] {
+        if action.starts_with("$verb:") || action.starts_with("$verb ") { return true }
+    }
+    if action.starts_with("rebase") {
+        for step in ["pick", "continue", "reword", "edit", "squash", "fixup"] {
+            if action.contains(" ($step):") { return true }
+        }
+    }
+    action.contains(": Merge made by ")
+}
+
+/// Whether `name` says which commit was checked out instead of which branch: an id, `HEAD`, or one counted from another
+/// name, as in `main~2`.
+priv fn is_commit(name: str) -> bool {
+    name == "HEAD" || name.contains("~") || name.contains("^") || (name.len() == 40 && std.enc.is_lower_hex(name))
+}
+
+/// A commit in the history.
+@derive(Eq, Show)
+priv struct Node {
+    id: str
+    parents: Vec<str>
+    /// The branches that end here, without `refs/heads/` or the name of a remote.
+    branches: Vec<str>
+    subject: str
+}
+
+/// Reads an id, the ids of the parents, the refs, and a subject.
+priv fn node_of(line: str) -> Option<Node> {
+    let fields = line.split("\u{1f}")
+    if fields.len() != 4 { return .None }
+    let branches: Vec<str> = []
+    for ref in fields[2].split(", ") {
+        if branch_of(ref) is .Some(branch) { branches.push(branch.clone()) }
+    }
+    .Some(Node {
+        id: fields[0].clone(),
+        parents: [id.clone() for id in fields[1].split(" ") if !id.is_empty()],
+        branches,
+        subject: fields[3].clone(),
+    })
+}
+
+/// The name of the branch in `ref`. Tags and other refs give `.None`.
+priv fn branch_of(ref: str) -> Option<str> {
+    let name = (try std.text.strip_prefix(ref, "HEAD -> ")).ok() ?? ref.clone()
+    if (try std.text.strip_prefix(name, "refs/heads/")) is .Ok(branch) { return .Some(branch.clone()) }
+    let remote = (try std.text.strip_prefix(name, "refs/remotes/")).ok()?
+    .Some((try std.text.split_once(remote, "/")).ok()?.after.clone())
+}
+
+/// The branch with a ticket in its name that each commit belongs to, by id, from the merges and from where branches
+/// end. A branch passes its name on to first parents, up to the main branch. `nodes` has children before parents.
+priv fn merged_branches(nodes: Vec<Node>, m: worklog.core.TicketMatcher) -> Map<str, str> {
+    let main = main_line(nodes)
+    let names: Map<str, str> = Map.new()
+    for node in nodes {
+        if node.parents.len() > 1 && merged_branch(node.subject) is .Some(branch) {
+            if m.find_first(branch).is_some() && !names.contains(node.parents[1]) {
+                names.insert(node.parents[1].clone(), branch.clone())
+            }
+        }
+        if main.contains(node.id) {
+            let _ = names.remove(node.id)
+            continue
+        }
+        if own_branch(node, m) is .Some(branch) { names.insert(node.id.clone(), branch.clone()) }
+        if node.parents.is_empty() || names.contains(node.parents[0]) { continue }
+        if names.lookup(node.id) is .Some(branch) { names.insert(node.parents[0].clone(), branch.clone()) }
+    }
+    names
+}
+
+/// The branch that the commit itself points to: the one that a merge went into, or the one that ends here. `.None`
+/// when branches for more than one ticket end here.
+priv fn own_branch(node: Node, m: worklog.core.TicketMatcher) -> Option<str> {
+    if node.parents.len() > 1 && worklog.core.merge_target(node.subject) is .Some(target) {
+        if m.find_first(target).is_some() { return .Some(target.clone()) }
+    }
+    let found: Option<str> = .None
+    let tickets: Vec<str> = []
+    for branch in node.branches {
+        let .Some(ticket) = m.find_first(branch) else { continue }
+        if tickets.contains(ticket) { continue }
+        if found is .None { found = .Some(branch.clone()) }
+        tickets.push(ticket.clone())
+    }
+    if tickets.len() == 1 { found } else { .None }
+}
+
+/// The commits that the main branches lead to by first parents.
+priv fn main_line(nodes: Vec<Node>) -> Set<str> {
+    let first_parents: Map<str, str> = Map.new()
+    for node in nodes {
+        if !node.parents.is_empty() { first_parents.insert(node.id.clone(), node.parents[0].clone()) }
+    }
+    let line: Set<str> = Set.new()
+    for node in nodes {
+        if !node.branches.any({ name => worklog.core.is_main_branch(name) }) { continue }
+        let at: Option<str> = .Some(node.id.clone())
+        while at is .Some(id) {
+            if !line.insert(id.clone()) { break }
+            at = first_parents.lookup(id)
+        }
+    }
+    line
+}
+
+/// The branch that a merge brought in, from the subjects that git, GitHub and Bitbucket write.
+priv fn merged_branch(subject: str) -> Option<str> {
+    if (try std.text.strip_prefix(subject, "Merged in ")) is .Ok(rest) { return first_word(rest) }
+    for start in ["Merge branch '", "Merge remote-tracking branch '"] {
+        if (try std.text.strip_prefix(subject, start)) is .Ok(rest) {
+            return .Some((try std.text.split_once(rest, "'")).ok()?.before.clone())
+        }
+    }
+    let rest = (try std.text.strip_prefix(subject, "Merge pull request #")).ok()?
+    first_word((try std.text.split_once(rest, " from ")).ok()?.after)
+}
+
+priv fn first_word(text: str) -> Option<str> {
+    let word = text.split(" ")[0].clone()
+    if word.is_empty() { .None } else { .Some(word) }
+}

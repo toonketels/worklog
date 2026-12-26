@@ -11,8 +11,8 @@ priv fn utc() -> Zone needs { std.sys.Fs } fails { time.TzError, std.sys.IoError
 /// Rules as three sources would declare them. `calendar` declares none.
 priv fn source_rules() -> Map<str, Rules> {
     let rules: Map<str, Rules> = Map.new()
-    rules.insert("git", Rules { commit_prefix: true, branch_or_repo: true, repo_day: true })
-    rules.insert("claude", Rules { branch_or_repo: true, single_mention: true, repo_day: true })
+    rules.insert("git", Rules { commit_subject: true, branch: true, repo_day: true })
+    rules.insert("claude", Rules { branch: true, repo: true, single_mention: true, repo_day: true })
     rules.insert("zsh", Rules {})
     rules
 }
@@ -110,21 +110,48 @@ priv fn ticket_of(current: Map<i64, Attribution>, id: i64) -> Option<str> {
 test "a commit subject that starts with a ticket is high" {
     assert direct(commit(1, "PROJ-12: fix login")?)? == [row(1, "PROJ-12", "commit-prefix", .High)]
     assert direct(commit(1, "OPS-4: rotate logs")?)? == [row(1, "OPS-4", "commit-prefix", .High)]
-    assert direct(commit(1, "fix PROJ-12 login")?)? == []
+    assert direct(commit(1, "feat(PROJ-12): add login")?)? == [row(1, "PROJ-12", "commit-prefix", .High)]
 }
 
-test "the prefix rule reads commits only" {
+test "the only ticket elsewhere in a commit subject is medium" {
+    assert direct(commit(1, "fix the login (PROJ-12)")?)? == [row(1, "PROJ-12", "commit-subject", .Med)]
+    assert direct(commit(1, "align PROJ-1 with PROJ-2")?)? == []
+}
+
+test "a merge is work on the branch it went into, unless that is a main branch" {
+    for (subject, ticket) in [
+        ("Merge remote-tracking branch 'origin/PROJ-1-a' into PROJ-2-b", "PROJ-2"),
+        ("Merge origin/develop into 'PROJ-2-b'", "PROJ-2"),
+        ("Merge branch 'PROJ-1-a' into develop", "PROJ-1"),
+        ("Merge branch 'PROJ-1-a' into origin/main", "PROJ-1"),
+    ] {
+        assert direct(commit(1, subject)?)? == [row(1, ticket, "commit-subject", .Med)]
+    }
+    assert direct(commit(1, "Merge branch 'PROJ-1-a' into research")?)? == []
+}
+
+test "the branch of a commit beats the one it was merged from, and the subject beats both" {
+    let merged = commit(1, "plain")?.with_context("merged-branch", "PROJ-3-c")
+    assert direct(merged.clone())? == [row(1, "PROJ-3", "merged-branch:PROJ-3-c", .Med)]
+    let made = merged.with_context("branch", "PROJ-4-d")
+    assert direct(made.clone())? == [row(1, "PROJ-4", "branch:PROJ-4-d", .High)]
+    assert direct(Event { detail: "see PROJ-5", ..made })? == [row(1, "PROJ-5", "commit-subject", .Med)]
+}
+
+test "the subject rules read commits only" {
     assert direct(event(1, "git", "merge", "PROJ-12: fix login")?)? == []
 }
 
 test "a branch beats the repo name, and the leftmost ticket wins" {
-    let e = commit(1, "no prefix")?.in_repo("my-app-proj_3").with_context("branch", "PROJ-1-and-PROJ-2-x")
+    let e = prompt(1)?.in_repo("my-app-proj_3").with_context("branch", "PROJ-1-and-PROJ-2-x")
     assert direct(move e)? == [row(1, "PROJ-1", "branch:PROJ-1-and-PROJ-2-x", .High)]
 }
 
-test "a ticket in the repo name is high, also under a branch without one" {
+test "a ticket in the repo name is high, also under a branch without one, but not for commits" {
     let want = [row(1, "OPS-12", "repo:my-app-ops_12_login", .High)]
-    assert direct(commit(1, "no prefix")?.in_repo("my-app-ops_12_login"))? == want
+    assert direct(prompt(1)?.in_repo("my-app-ops_12_login"))? == want
+    // Folders are used again for other tickets.
+    assert direct(commit(1, "no prefix")?.in_repo("my-app-ops_12_login"))? == []
     assert direct(prompt(1)?.in_repo("my-app-ops_12_login").with_context("branch", "main"))? == want
 }
 

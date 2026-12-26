@@ -108,8 +108,9 @@ pub struct Attribution {
 pub enum OnConflict {
     /// Leave the stored event as it is.
     Keep
-    /// Replace the repo when the reported one contains a ticket and the stored one doesn't.
-    UpgradeRepo
+    /// Replace the repo and add to the context. When only the stored event has a `branch`, its repo stays: git forgets
+    /// where a commit was made.
+    RefreshPlacement
     /// Replace the detail and the context.
     RefreshDetail
 }
@@ -117,10 +118,12 @@ pub enum OnConflict {
 /// The automatic rules that apply to a source's events.
 @derive(Copy, Eq, Show)
 pub struct Rules {
-    /// The detail starts with a ticket.
-    pub commit_prefix: bool = false
-    /// The branch or the repo contains a ticket.
-    pub branch_or_repo: bool = false
+    /// The subject of the commit names a ticket.
+    pub commit_subject: bool = false
+    /// The branch contains a ticket: the one in the context as `branch`, or else as `merged-branch`.
+    pub branch: bool = false
+    /// The name of the repo contains a ticket.
+    pub repo: bool = false
     /// The text mentions exactly one ticket.
     pub single_mention: bool = false
     /// The other events in the same repo on the same day are for one ticket.

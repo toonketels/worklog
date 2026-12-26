@@ -19,7 +19,7 @@ Tickets are recognised by their key, such as `PROJ-12`. You don't need Jira, but
 ## How it works
 
 1. **Collect.** Each commit, prompt and shell command is an event with a time.
-2. **Decide.** Rules look for a ticket at the start of a commit message, in the text or the branch of a prompt, and in the name of the repository. Git doesn't tell on which branch a commit was made, so a ticket that is only in the branch name isn't found for commits. If the day has just one ticket in a repository, the rest of that day's commits and prompts there are taken to be for it. An event that still has no ticket counts for the nearest event in its block that has one.
+2. **Decide.** Rules look for a ticket in a commit's message, in the branch it was made on or merged from, and in the text, the branch or the repository of a prompt. Git forgets after a while on which branch a commit was made, so run `worklog update` now and then: worklog remembers it. If the day has just one ticket in a repository, the rest of that day's commits and prompts there are taken to be for it. An event that still has no ticket counts for the nearest event in its block that has one.
 3. **Add up.** Events close together form a block of work. A pause longer than `gap_minutes` (60) ends the block. Each event gets the time since the event before it, and the first one gets `pad_minutes` (15).
 
 So the hours are estimates. A lunch break of 50 minutes counts as work, and what you do after the last event of a block doesn't count.

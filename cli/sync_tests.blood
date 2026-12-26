@@ -42,7 +42,7 @@ priv fn parents_of(pairs: Vec<(str, str)>) -> Map<str, str> {
 
 /// An empty database with an event for each ticket.
 priv fn prepare_for(tickets: Vec<str>) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Fs }
-fails { worklog.store.Error, std.sys.IoError, sql.Error, std.Malformed, worklog.core.TicketMatcher.Error } {
+fails { worklog.store.Error, std.sys.IoError, sql.Error, std.Malformed } {
     prepare()?
     for i in 0..tickets.len() {
         store("git", [commit("e$i", "x")?])?

@@ -70,6 +70,10 @@ test "the commit rule is strict" {
     assert m.commit_prefix("PROJ_12: add login") is .None
     assert m.commit_prefix("fix PROJ-12") is .None
     assert m.commit_prefix("") is .None
+    assert m.commit_prefix("feat(PROJ-12): add login") == .Some("PROJ-12")
+    for subject in ["(PROJ-12) x", "feat (PROJ-12)", "feat(ui, PROJ-12)", "feat(proj-12): x", "feat("] {
+        assert m.commit_prefix(subject) is .None
+    }
 }
 
 test "at least one key is required" {

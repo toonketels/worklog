@@ -83,6 +83,12 @@ priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, 
     std.sys.write_text(path, text)?
 }
 
+priv fn context(pairs: Vec<(str, str)>) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for pair in pairs { m.insert(pair.0.clone(), pair.1.clone()) }
+    m
+}
+
 test "commits of the author become events" {
     provide { std.sys.SystemEnv } {
         let path = std.sys.Env.var("PATH") ?? ""
@@ -109,7 +115,7 @@ test "commits of the author become events" {
                 repo: .Some("alpha"),
                 kind: "commit",
                 detail: "PROJ-1: first",
-                context: Map.new(),
+                context: context([("branch", "main")]),
             }
             assert scan_git(config(t.path()), options("2026-05-05")?)?.events.len() == 1
             let nobody = GitConfig { author: "Nobody", ..config(t.path()) }
@@ -136,113 +142,87 @@ test "a subject that is not UTF-8 gets replacement characters" {
     }
 }
 
-test "the same commit in two checkouts has one id" {
+/// Each event as `subject: repo branch merged-branch`, sorted.
+priv fn placed(found: worklog.core.Sources.Found) -> Vec<str> {
+    let lines: Vec<str> = []
+    for e in found.events {
+        let branch = e.context.lookup("branch") ?? "-"
+        let merged = e.context.lookup("merged-branch") ?? "-"
+        lines.push("${e.detail}: ${e.repo ?? "-"} $branch $merged")
+    }
+    lines.sort()
+    lines
+}
+
+test "a commit is one event, from the folder where it was made" {
     provide { std.sys.SystemEnv } {
         let path = std.sys.Env.var("PATH") ?? ""
         provide { std.sys.SystemFs, std.sys.SystemProcess, PlainGit(move path), worklog.core.Progress.Null, std.tasks.PoolTasks } {
             let t = std.r#test.TempDir.with_prefix("git")?
             defer std.r#test.TempDir.close_quiet(move t)
-            make_repo(t.join("alpha")?)?
-            commit(t.join("alpha")?, "2026-05-02T10:00:00Z", "x")?
-            git(t.path(), "2026-05-02T10:00:00Z", ["clone", "-q", "alpha", "my-app"])?
-            // A linked worktree has a file called .git.
-            git(t.join("alpha")?, "2026-05-02T10:00:00Z", ["worktree", "add", "-q", "../proj_7", "-b", "proj_7"])?
-            assert std.sys.Fs.stat(t.join("proj_7/.git")?)?.kind is .File
-            let found = scan_git(config(t.path()), options("2026-05-01")?)?.events
-            assert [e.repo.clone() ?? "" for e in found] == ["alpha", "my-app", "proj_7"]
-            assert found[1].external_id == found[0].external_id
-            assert found[2].external_id == found[0].external_id
+            let at = "2026-05-02T10:00:00Z"
+            let alpha = t.join("alpha")?
+            make_repo(alpha)?
+            commit(alpha, at, "seed")?
+            git(t.path(), at, ["clone", "-q", "alpha", "a-proj_8_clone"])?
+            git(alpha, at, ["worktree", "add", "-q", "../a-proj_7_tree", "-b", "PROJ-7-x"])?
+            let tree = t.join("a-proj_7_tree")?
+            assert std.sys.Fs.stat(std.path.join(tree, ".git"))?.kind is .File
+            commit(tree, at, "on 7")?
+            // The folder is used again for other work.
+            git(tree, at, ["checkout", "-q", "-b", "PROJ-9-y"])?
+            commit(tree, at, "on 9")?
+            git(tree, at, ["branch", "-m", "tidy"])?
+            commit(tree, at, "renamed")?
+            git(tree, at, ["checkout", "-q", "--detach"])?
+            commit(tree, at, "on no branch")?
+            assert placed(scan_git(config(t.path()), options("2026-05-01")?)?) == [
+                "on 7: a-proj_7_tree PROJ-7-x PROJ-7-x",
+                "on 9: a-proj_7_tree PROJ-9-y -",
+                "on no branch: a-proj_7_tree - -",
+                "renamed: a-proj_7_tree tidy -",
+                "seed: alpha main -",
+            ]
         }
     }
 }
 
-/// Makes the repository `alpha` in `root` with worktrees that differ in what `git log --all` prints there, two
-/// that don't, a clone with a worktree, a bare repository with worktrees, and worktrees of a repository that is gone.
-priv fn make_family(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env }
-fails { std.sys.IoError, NotFound } {
-    // One time for all commits: git then prints them in the order in which it finds them.
-    let at = "2026-05-02T10:00:00Z"
-    let alpha = std.path.join(root, "alpha")
-    make_repo(alpha)?
-    commit(alpha, at, "PROJ-1: base")?
-    git(alpha, at, ["config", "extensions.worktreeConfig", "true"])?
-    // `a_bad` comes before `alpha`, so it is the first of those that would share.
-    let names = ["same_1", "same_2", "loose_1", "loose_2", "bisect", "own_ref", "names", "names_link", "settings", "unborn", "a_bad"]
-    for name in names {
-        git(alpha, at, ["worktree", "add", "-q", "../$name", "-b", name.clone()])?
-    }
-    commit(std.path.join(root, "same_2"), at, "PROJ-2: on a branch")?
-    for name in ["loose_1", "loose_2"] {
-        let dir = std.path.join(root, name)
-        git(dir, at, ["checkout", "-q", "--detach"])?
-        commit(dir, at, "on no branch, $name")?
-    }
-    for (name, ref) in [("bisect", "refs/bisect/bad"), ("own_ref", "refs/worktree/x")] {
-        let dir = std.path.join(root, name)
-        commit(dir, at, "only in $ref")?
-        git(dir, at, ["update-ref", ref.clone(), "HEAD"])?
-        git(dir, at, ["reset", "-q", "--hard", "HEAD~1"])?
-    }
-    put("$root/names/.mailmap", "Someone Else <ada@example.com>\n")?
-    // Git ignores a link, whatever it points to.
-    std.sys.Fs.symlink("../names/.mailmap", "$root/names_link/.mailmap")?
-    // Git stops at a value that it can't read.
-    git("$root/a_bad", at, ["config", "--worktree", "diff.renames", "nonsense"])?
-    git("$root/settings", at, ["config", "--worktree", "grep.patternType", "fixed"])?
-    git("$root/unborn", at, ["checkout", "-q", "--orphan", "empty"])?
-    git(root, at, ["clone", "-q", "alpha", "my-app"])?
-    let clone = std.path.join(root, "my-app")
-    git(clone, at, ["config", "mailmap.file", ".names"])?
-    git(clone, at, ["worktree", "add", "-q", "../map_file", "-b", "map_file"])?
-    put("$root/map_file/.names", "Someone Else <ada@example.com>\n")?
-    put("$root/broken/.git", "gitdir: nowhere")?
-
-    // A bare repository in a folder of its own, with worktrees beside that folder.
-    let source = std.path.join(root, ".source")
-    make_repo(source)?
-    put("$source/.mailmap", "Someone Else <ada@example.com>\n")?
-    git(source, at, ["add", ".mailmap"])?
-    commit(source, at, "PROJ-4: with a mailmap")?
-    git(root, at, ["clone", "-q", "--bare", ".source", "hub/.bare"])?
-    put("$root/hub/.git", "gitdir: ./.bare\n")?
-    for name in ["hub_1", "hub_2"] {
-        git(std.path.join(root, "hub"), at, ["worktree", "add", "-q", "../$name", "-b", name.clone()])?
-    }
-    std.sys.Fs.remove("$root/hub_2/.mailmap")?
-
-    let gone = std.path.join(root, "gone")
-    make_repo(gone)?
-    commit(gone, at, "PROJ-3: gone")?
-    for name in ["left_1", "left_2"] { git(gone, at, ["worktree", "add", "-q", "../$name", "-b", name.clone()])? }
-    // Folders whose name starts with a dot are skipped.
-    std.sys.Fs.rename(gone, "$root/.gone")?
-}
-
-test "folders of one repository give the events that reading each of them gives" {
+test "without git's log of a folder, the merges tell the branch" {
     provide { std.sys.SystemEnv } {
         let path = std.sys.Env.var("PATH") ?? ""
         provide { std.sys.SystemFs, std.sys.SystemProcess, PlainGit(move path), worklog.core.Progress.Null, std.tasks.PoolTasks } {
             let t = std.r#test.TempDir.with_prefix("git")?
             defer std.r#test.TempDir.close_quiet(move t)
-            make_family(t.path())?
-            // A pattern of which the meaning depends on a setting.
-            for author in ["Ada", "A.a", "Someone"] {
-                let g = GitConfig { author: author.clone(), ..config(t.path()) }
-                let expected = worklog.core.Sources.Found { events: [], skipped: [] }
-                for repo in discover_repos(g.roots, g.max_depth) {
-                    let commits = commits_in(repo, author, "2026-05-01T00:00+00:00")?
-                    if commits is .None { expected.skipped.push(repo.clone()) }
-                    expected.events.append_move(commits ?? [])
-                }
-                assert expected.events.len() > 0
-                assert [std.path.file_name(path)? for path in expected.skipped] == ["a_bad", "broken", "left_1", "left_2"]
-                assert scan_git(g, options("2026-05-01")?)? == expected
-            }
+            let at = "2026-05-02T10:00:00Z"
+            let alpha = t.join("alpha")?
+            make_repo(alpha)?
+            commit(alpha, at, "seed")?
+            git(alpha, at, ["checkout", "-q", "-b", "PROJ-5-done"])?
+            commit(alpha, at, "one")?
+            commit(alpha, at, "two")?
+            // A tag is not a branch.
+            git(alpha, at, ["tag", "PROJ-1-tag"])?
+            git(alpha, at, ["checkout", "-q", "main"])?
+            git(alpha, at, ["merge", "-q", "--no-ff", "-m", "Merged in PROJ-5-done (pull request #1)", "PROJ-5-done"])?
+            git(alpha, at, ["branch", "-q", "-D", "PROJ-5-done"])?
+            git(alpha, at, ["checkout", "-q", "-b", "PROJ-6-open"])?
+            commit(alpha, at, "still open")?
+            git(alpha, at, ["checkout", "-q", "main"])?
+            commit(alpha, at, "direct")?
+            std.sys.Fs.remove("$alpha/.git/logs/HEAD")?
+            assert placed(scan_git(config(t.path()), options("2026-05-01")?)?) == [
+                "Merged in PROJ-5-done (pull request #1): alpha - -",
+                "direct: alpha - -",
+                "one: alpha - PROJ-5-done",
+                "seed: alpha - -",
+                "still open: alpha - PROJ-6-open",
+                "two: alpha - PROJ-5-done",
+            ]
         }
     }
 }
 
-test "git log runs once for folders where it prints the same" {
+test "git reads a repository once, and in another folder when one fails" {
     provide { std.sys.SystemEnv } {
         let path = std.sys.Env.var("PATH") ?? ""
         provide { std.sys.SystemFs } {
@@ -253,20 +233,34 @@ test "git log runs once for folders where it prints the same" {
                 std.sys.SystemProcess, PlainGit(move path), NoteLogs(t.join("logs")?), LogProgress(t.join("progress")?),
                 std.tasks.Tasks.Deterministic,
             } {
-                std.sys.Fs.make_dir_all(code)?
-                make_family(code)?
-                assert discover_repos([code.clone()], 3).len() == 20
-                let _ = scan_git(config(code), options("2026-05-01")?)?
+                let at = "2026-05-02T10:00:00Z"
+                let alpha = std.path.join(code, "alpha")
+                make_repo(alpha)?
+                commit(alpha, at, "base")?
+                for name in ["a_1", "a_2"] { git(alpha, at, ["worktree", "add", "-q", "../$name", "-b", name.clone()])? }
+                // Git stops at a value that it can't read.
+                git(alpha, at, ["config", "extensions.worktreeConfig", "true"])?
+                git(alpha, at, ["config", "--worktree", "diff.renames", "nonsense"])?
+                // A bare repository in a folder of its own.
+                git(code, at, ["clone", "-q", "--bare", "alpha", "hub/.bare"])?
+                put("$code/hub/.git", "gitdir: ./.bare\n")?
+                git("$code/hub", at, ["worktree", "add", "-q", "../hub_1", "-b", "hub_1"])?
+                commit("$code/hub_1", at, "in the hub")?
+                // Worktrees of a repository that is gone.
+                let gone = std.path.join(code, "gone")
+                make_repo(gone)?
+                commit(gone, at, "gone")?
+                for name in ["left_1", "left_2"] { git(gone, at, ["worktree", "add", "-q", "../$name", "-b", name.clone()])? }
+                std.sys.Fs.rename(gone, "$code/.gone")?
+
+                let found = scan_git(config(code), options("2026-05-01")?)?
+                assert placed(found) == ["base: alpha main -", "in the hub: hub_1 hub_1 -"]
+                assert [std.path.file_name(path)? for path in found.skipped] == ["left_1", "left_2"]
                 let logs = lines_of(std.sys.Fs.read_text(t.join("logs")?)?)
-                assert logs == [
-                    "a_bad", "alpha", "bisect", "broken", "hub", "hub_1", "hub_2", "left_1", "left_2", "loose_1",
-                    "loose_2", "map_file", "my-app", "names", "names_link", "own_ref", "settings", "unborn",
-                ]
+                // Twice where it works: the author's commits, and the history.
+                assert logs == ["alpha", "a_1", "a_1", "hub", "hub", "left_1", "left_2"]
                 let steps = lines_of(std.sys.Fs.read_text(t.join("progress")?)?)
-                // alpha, same_1 and same_2 are done together.
-                assert steps.slice(0, 3) == ["git 0/20", "git 1/20", "git 4/20"]
-                assert steps.slice(3, 19) == ["git $n/20" for n in 5..21]
-                assert steps.slice(19, steps.len()) == ["git finished"]
+                assert steps == ["git 0/7", "git 3/7", "git 5/7", "git 6/7", "git 7/7", "git finished"]
             }
         }
     }
@@ -280,7 +274,9 @@ test "git runs once in each repository, in path order" {
         let found = scan_git(config("/code"), o)?.events
         assert [e.external_id.clone() for e in found] == ["a", "b"]
         let args = "git log --all --author=Ada --since=2026-05-01T00:00+02:00 --format=%H%x1f%aI%x1f%s"
-        assert std.sys.Fs.read_text("/calls")? == "/code/alpha: $args\n/code/my-app: $args\n"
+        let more = "git log --all --topo-order --decorate=full --since=2026-05-01T00:00+02:00 --format=%H%x1f%P%x1f%D%x1f%s"
+        let calls = lines_of(std.sys.Fs.read_text("/calls")?)
+        assert calls == ["/code/alpha: $args", "/code/alpha: $more", "/code/my-app: $args", "/code/my-app: $more"]
         assert std.sys.Fs.read_text("/log")? == "git 0/2\ngit 1/2\ngit 2/2\ngit finished\n"
     }
 }
