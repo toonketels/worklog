@@ -1,7 +1,7 @@
 namespace worklog.store
 
 test "a new database gets the schema at version 3" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         assert sql.sqlite.Sqlite.pragma_i64("user_version")? == 3
         let names = sql.column<str>(
@@ -14,7 +14,7 @@ test "a new database gets the schema at version 3" {
 }
 
 test "the stored schema is the text of the migrations" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let expected: Vec<str> = []
         for migration in MIGRATIONS {
@@ -34,7 +34,7 @@ test "the stored schema is the text of the migrations" {
 }
 
 test "migrating twice changes nothing" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         sql.exec_script("INSERT INTO labels VALUES ('PROJ-1', 'shape', 'round')")?
         migrate()?
@@ -44,7 +44,7 @@ test "migrating twice changes nothing" {
 }
 
 test "a database at an older version keeps its rows" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         sql.exec_script(MIGRATIONS[0].script)?
         sql.exec_script("PRAGMA user_version = 1")?
         sql.exec_script("INSERT INTO intervals VALUES ('2026-05-04', '2026-05-04#1', 's', 'e', 60, NULL, 'unresolved', NULL, NULL)")?
@@ -63,7 +63,7 @@ test "a database from a newer worklog is refused" {
 }
 
 test "a database with only the tables of another program is refused and stays as it was" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         sql.exec_script("CREATE TABLE contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)")?
         assert (try migrate()) is .Err(.Foreign)
         assert sql.sqlite.Sqlite.pragma_i64("user_version")? == 0
@@ -73,7 +73,7 @@ test "a database with only the tables of another program is refused and stays as
 
 test "a table with one of worklog's names is not enough, at any version" {
     for version in 0..5 {
-        provide { sql.sqlite.Memory } {
+        provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
             sql.exec_script("CREATE TABLE labels (id INTEGER PRIMARY KEY, name TEXT); PRAGMA user_version = $version")?
             assert (try migrate()) is .Err(.Foreign)
             assert sql.sqlite.Sqlite.pragma_i64("user_version")? == version.to_i64()
@@ -83,7 +83,7 @@ test "a table with one of worklog's names is not enough, at any version" {
 }
 
 test "the check of a file refuses only the database of another program, as migrating does" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let scripts = [
             ("CREATE TABLE contacts (name TEXT)", false),
             ("CREATE TABLE contacts (name TEXT); PRAGMA user_version = 3", false),
@@ -110,7 +110,7 @@ test "the check of a file refuses only the database of another program, as migra
 test "a table of your own in worklog's database is no reason to refuse it" {
     // At every version that a worklog has left behind.
     for last in 1..4 {
-        provide { sql.sqlite.Memory } {
+        provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
             for n in 0..last { sql.exec_script(MIGRATIONS[n].script)? }
             sql.exec_script("PRAGMA user_version = $last")?
             sql.exec_script("CREATE TABLE notes (text TEXT)")?
@@ -121,7 +121,7 @@ test "a table of your own in worklog's database is no reason to refuse it" {
 }
 
 test "a failed migration leaves schema and version as they were" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let broken = [
             Migration { version: 1, script: "CREATE TABLE first (id INTEGER);" },
             Migration { version: 2, script: "CREATE TABLE events (id INTEGER PRIMARY KEY); NOT VALID SQL HERE" },
@@ -133,7 +133,7 @@ test "a failed migration leaves schema and version as they were" {
 }
 
 test "migrating works after a failed first migration" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let broken = [
             Migration { version: 1, script: "CREATE TABLE events (id INTEGER PRIMARY KEY); NOT VALID SQL HERE" },
         ]
@@ -145,7 +145,7 @@ test "migrating works after a failed first migration" {
 }
 
 test "the version rolls back with the transaction that set it" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         let failed = try sql.tx_write { mut tx =>
             set_version(tx, 7)?
             tx.exec(sql"NOT VALID SQL HERE")?
@@ -156,7 +156,7 @@ test "the version rolls back with the transaction that set it" {
 }
 
 test "a row for an event that does not exist is refused" {
-    provide { sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let orphan = try sql.exec(
             "INSERT INTO auto_attributions VALUES (999, 'PROJ-1', 'commit-prefix', 'high', '2026-05-04T09:10:00.000Z')",
@@ -167,7 +167,7 @@ test "a row for an event that does not exist is refused" {
 }
 
 test "migrating while another connection writes is refused as busy" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
         let dir = std.r#test.TempDir.with_prefix("worklog-store")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let path = dir.join("worklog.db")?
@@ -184,7 +184,7 @@ test "migrating while another connection writes is refused as busy" {
 }
 
 /// The outcome of migrating the file at `path` over a connection of its own.
-priv fn migrate_at(path: str) -> Result<(), Error> needs { std.sys.Fs } fails { sql.Error } {
+priv fn migrate_at(path: str) -> Result<(), Error> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     provide { sql.sqlite.Open(path, busy_ms: 50) } {
         try migrate()
     }

@@ -251,9 +251,16 @@ test "lines end at any line break, and a cut last line is skipped" {
 
 test "lines longer than one read" {
     let long = std.text.repeat("x", 3 * READ_SIZE)
-    let found = scan_lines([prompt("u1", "a"), prompt("u2", "$long PROJ-6"), prompt("u3", "b")])?
-    assert ids_of(found) == ["s1:u1", "s1:u2", "s1:u3"]
-    assert (found[1].context.lookup("mentions") ?? "") == "PROJ-6"
+    // On real files and tasks, because so much text doesn't fit in the memory of Blood's test interpreter.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, worklog.core.Progress.Null, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("claude")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let lines: Vec<str> = [prompt("u1", "a"), prompt("u2", "$long PROJ-6"), prompt("u3", "b")]
+        put(t.join("-w-alpha/s.jsonl")?, std.text.join(lines, "\n"))?
+        let found = scan_claude(ClaudeConfig { projects_dir: t.path().clone() }, [], options("2026-05-01")?)?
+        assert ids_of(found) == ["s1:u1", "s1:u2", "s1:u3"]
+        assert (found[1].context.lookup("mentions") ?? "") == "PROJ-6"
+    }
 }
 
 test "deeply nested values" {

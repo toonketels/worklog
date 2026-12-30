@@ -82,7 +82,7 @@ priv fn type_command(at: str, command: str) needs { std.sys.Fs } fails { std.sys
 }
 
 /// Stores commits in the database, each a time and a subject.
-priv fn commit_all(commits: Vec<(str, str)>) needs { std.sys.Fs }
+priv fn commit_all(commits: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Clock }
 fails { sql.Error, worklog.store.Error, std.Malformed } {
     provide { sql.sqlite.Open(DB, .{}) } {
         worklog.store.migrate()?
@@ -91,7 +91,7 @@ fails { sql.Error, worklog.store.Error, std.Malformed } {
 }
 
 /// The rows of `decisions` as `ticket reason`, in the order they were made.
-priv fn journal() -> Vec<str> needs { std.sys.Fs } fails { sql.Error } {
+priv fn journal() -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
     provide { sql.sqlite.Open(DB, .{}) } {
         sql.column<str>(sql"SELECT event_id || ' ' || coalesce(ticket, '-') || ' ' || reason FROM decisions ORDER BY id")?
     }

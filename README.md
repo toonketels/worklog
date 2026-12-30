@@ -34,7 +34,7 @@ When nothing decides what a block was for, its time is `(unresolved)`. `worklog 
 
 worklog runs on Macs with Apple silicon and should run on Linux. Only the Mac has been tested.
 
-You build it from source with [Blood](https://github.com/anomalyco/blood); install that first. worklog was built with Blood 0.0.19. Blood is still changing, so another version may not build it. If you have a different one, `blood toolchain install 0.0.19` and `blood toolchain default 0.0.19` switch to it.
+You build it from source with [Blood](https://github.com/anomalyco/blood); install that first. worklog needs Blood 0.0.26. Blood is still changing, so another version may not build it. If you have a different one, `blood` asks to download 0.0.26 and uses it for worklog only.
 
 ```sh
 git clone https://github.com/toonketels/worklog
