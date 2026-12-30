@@ -320,21 +320,11 @@ test "the current attributions are those of the view" {
             rows.push("${a.event_id}|${ticket_of(a.work) ?? ""}|${a.reason}|$method|$confidence")
         }
         assert rows == expected
-    }
-    // Blood's SQLite can't query the view, so the real one tells what is in it, where it is installed.
-    provide { std.sys.SystemProcess } {
-        let cmd = std.sys.command("sqlite3")
-        let schema = std.text.join([migration.script.clone() for migration in MIGRATIONS], ";")
-        let query = "SELECT event_id, ticket, reason, method, confidence FROM current_attributions ORDER BY event_id"
-        cmd.args = [":memory:", "$schema;$MIXED;$query"]
-        match (try std.sys.Process.run_status(cmd)) {
-            .Ok(output) => {
-                assert output.stdout.lines() == expected
-            },
-            .Err(e) => {
-                assert e.kind is .NotFound
-            },
-        }
+        let view = sql"""
+            SELECT event_id || '|' || coalesce(ticket, '') || '|' || reason || '|' || method || '|' || confidence
+            FROM current_attributions ORDER BY event_id
+            """
+        assert sql.column<str>(view)? == expected
     }
 }
 
@@ -342,7 +332,7 @@ test "many decisions can be read" {
     provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
         migrate()?
         let at = instant("2026-07-01T10:00:00Z")?
-        // Blood's SQLite gives up on a join that compares more than 25 million pairs of rows, which is 5,000 by 5,000.
+        // A join of the two tables would compare more than 25 million pairs of rows, where Blood 0.0.19 gave up.
         sql.tx_write { mut tx =>
             for id in 1..5_002 {
                 save_event(tx, "git", commit("$id", "alpha")?, .Keep)?

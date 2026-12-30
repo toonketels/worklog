@@ -126,7 +126,7 @@ test "a failed migration leaves schema and version as they were" {
             Migration { version: 1, script: "CREATE TABLE first (id INTEGER);" },
             Migration { version: 2, script: "CREATE TABLE events (id INTEGER PRIMARY KEY); NOT VALID SQL HERE" },
         ]
-        assert (try migrate_to(broken)) is .Err(.Db(.Syntax { .. }))
+        assert (try migrate_to(broken)) is .Err(.Db(.Syntax))
         assert sql.sqlite.Sqlite.pragma_i64("user_version")? == 1
         assert sql.column<str>(sql"SELECT name FROM sqlite_master")? == ["first"]
     }

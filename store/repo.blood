@@ -113,7 +113,7 @@ pub fn save_events(
     source: str,
     events: Vec<worklog.core.RawEvent>,
     how: worklog.core.OnConflict,
-    on_done: |u64| -> (),
+    on_done: u64 -> (),
 ) needs { sql.Db } fails { sql.Error } {
     for i in 0..events.len() {
         save_event(tx, source, events[i], how)?
@@ -225,8 +225,8 @@ priv struct AutoAttributionRow {
 /// It takes more than one read, and outside a transaction another program can write between them. A caller that stores
 /// what it makes of the result must call this inside its transaction.
 pub fn current_attributions() -> Map<i64, worklog.core.Attribution> needs { sql.Db } fails { sql.Error } {
-    // The same rows as the view of that name, which Blood's SQLite can't query. It also gives up on a join that
-    // compares more than 25 million pairs of rows, so the tables are read one by one.
+    // The same rows as the view of that name. Blood's SQLite needs about four times as long for the view, so the
+    // tables are read one by one.
     let ids = sql.column<i64>(sql"SELECT id FROM events ORDER BY id")?
     let last: Map<i64, DecisionRow> = Map.new()
     let decisions = sql"SELECT event_id, action, ticket, reason FROM decisions ORDER BY id".query_as<DecisionRow>()?

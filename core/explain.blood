@@ -80,7 +80,7 @@ priv fn confidence_text(confidence: Confidence) -> str {
     }
 }
 
-priv fn seconds_where(rows: Vec<Interval>, keep: |Interval| -> bool) -> i64 {
+priv fn seconds_where(rows: Vec<Interval>, keep: Interval -> bool) -> i64 {
     let total = 0
     for row in rows {
         if keep(row) { total += row.seconds }

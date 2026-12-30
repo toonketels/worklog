@@ -46,7 +46,7 @@ pub layer worklog.core.Progress.Board(verb: str, steps: Vec<str>): worklog.core.
     }
 }
 
-/// Blood 0.0.19 refuses this as nested calls in the layer itself.
+/// Blood refuses this as nested calls in the layer itself.
 priv fn waiting(names: Vec<str>) -> std.sync.Shared<std.sync.Mutex<Vec<Step>>> {
     let steps = [Step { name: name.clone(), state: .Waiting } for name in names]
     std.sync.Shared.new_mutex(move steps)

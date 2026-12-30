@@ -954,6 +954,9 @@ test "only a regular file can be the database" {
 
 /// Files that all get the number of standard output.
 priv layer LowNumbers: std.sys.Fs needs { std.sys.Fs } {
+    fn open(_path: str, _how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        std.os.from_raw(1)
+    }
     fn open_mode_os(_path: std.path.OsPath, _how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
         std.os.from_raw(1)
     }
@@ -964,7 +967,7 @@ priv layer LowNumbers: std.sys.Fs needs { std.sys.Fs } {
 }
 
 test "a database file never has the number of a standard stream" {
-    provide { std.sys.MemFs, LowNumbers, DatabaseFiles(0o600) } {
+    provide { std.sys.MemFs, LowNumbers, DatabaseFiles } {
         for path in ["/x.db", "/x.db-wal"] {
             assert (try open_and_close(path)).err() == .Some(std.sys.io(.Other { code: std.os.EBADF }, path))
         }

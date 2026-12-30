@@ -216,10 +216,10 @@ priv fn lookup_of(response: http.ClientResponse, key: str) -> worklog.core.Looku
 priv fn failure_of(e: http.ClientError, what: str) -> str {
     let .Request { kind, .. } = e else { return "Jira's answer for $what is too long or damaged" }
     let why = match kind {
-        .Dns { .. } => "its address can't be found",
+        .Dns => "its address can't be found",
         .Connect { detail } => detail.clone(),
-        .Tls { .. } => "there is no secure connection",
-        .Timeout { .. } => "it takes too long",
+        .Tls => "there is no secure connection",
+        .Timeout => "it takes too long",
         _ => "the connection failed",
     }
     "can't reach Jira for $what: $why"

@@ -101,7 +101,7 @@ needs { worklog.core.Sources, std.sys.Clock, std.sys.Fs } fails { Fault } {
                 .None => .None,
             },
         },
-        .Init | .Db { .. } | .Help { .. } | .Completion { .. } => return .None,
+        .Init | .Db | .Help | .Completion => return .None,
     }
     .Some(job)
 }
@@ -109,12 +109,12 @@ needs { worklog.core.Sources, std.sys.Clock, std.sys.Fs } fails { Fault } {
 /// What the status line calls the work.
 pub fn Job.verb(j: Job) -> str {
     match j {
-        .Ingest { .. } => "ingesting",
-        .Attribute { .. } => "attributing",
-        .Update { .. } => "updating",
-        .Compute | .Resolve { .. } | .Report { .. } | .Explain { .. } => "computing",
-        .JiraSync { .. } => "asking Jira",
-        .Label { .. } => "labelling",
+        .Ingest => "ingesting",
+        .Attribute => "attributing",
+        .Update => "updating",
+        .Compute | .Resolve | .Report | .Explain => "computing",
+        .JiraSync => "asking Jira",
+        .Label => "labelling",
     }
 }
 
@@ -126,15 +126,15 @@ pub fn Job.steps(j: Job) -> Vec<str> needs { worklog.core.Sources } fails { Faul
             steps.push(SAVING.clone())
             steps
         },
-        .Attribute { .. } => [RULES.clone(), SAVING.clone()],
-        .Update { .. } => {
+        .Attribute => [RULES.clone(), SAVING.clone()],
+        .Update => {
             let steps = [s.name.clone() for s in chosen_sources(.None)?]
             steps.append_move([SAVING.clone(), RULES.clone()])
             steps
         },
-        .Compute | .Resolve { .. } | .Report { .. } | .Explain { .. } => [EVENTS.clone(), BLOCKS.clone(), SAVING.clone()],
-        .JiraSync { .. } => [TICKETS.clone(), PARENTS.clone()],
-        .Label { .. } => [],
+        .Compute | .Resolve | .Report | .Explain => [EVENTS.clone(), BLOCKS.clone(), SAVING.clone()],
+        .JiraSync => [TICKETS.clone(), PARENTS.clone()],
+        .Label => [],
     }
 }
 
