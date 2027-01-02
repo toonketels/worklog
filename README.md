@@ -34,7 +34,7 @@ When nothing decides what a block was for, its time is `(unresolved)`. `worklog 
 
 worklog runs on Macs with Apple silicon and should run on Linux. Only the Mac has been tested.
 
-You build it from source with [Blood](https://github.com/anomalyco/blood); install that first. worklog needs Blood 0.0.26. Blood is still changing, so another version may not build it. If you have a different one, `blood` asks to download 0.0.26 and uses it for worklog only.
+You build it from source with [Blood](https://github.com/anomalyco/blood); install that first. worklog needs Blood 0.0.30. Blood is still changing, so another version may not build it. If you have an older one, `blood` asks to download 0.0.30 and uses it for worklog only. A newer one can refuse to; then put `BLOOD_TOOLCHAIN=0.0.30` before each `blood` command.
 
 ```sh
 git clone https://github.com/toonketels/worklog
@@ -121,7 +121,7 @@ The variable goes before the command. If Jira doesn't accept your login, `jira-s
 
 **Who can read it.** worklog creates the file so that only you can read it. It doesn't encrypt it.
 
-**Network.** Only `worklog jira-sync` uses the network. It sends your email address, the API token and the keys of your tickets to the `site` in your config. The connection uses Blood's own TLS code, which hasn't been audited. Private network addresses are refused, so a Jira on such an address doesn't work.
+**Network.** Only `worklog jira-sync` uses the network. It sends your email address, the API token and the keys of your tickets to the `site` in your config. The connection is encrypted by [AWS-LC](https://github.com/aws/aws-lc), Amazon's cryptography library, which the build downloads. Blood's code around it hasn't been audited. Private network addresses are refused, so a Jira on such an address doesn't work.
 
 **Other programs.** worklog runs `git` to read your commits, and `init` asks it for your name. `jira-sync` also runs the program in `token_command`, if you set one and `JIRA_API_TOKEN` isn't set.
 

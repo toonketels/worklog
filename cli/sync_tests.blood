@@ -73,7 +73,7 @@ priv fn cached() -> Vec<str> needs { sql.Db } fails { sql.Error } {
 
 test "sync asks for each ticket once in key order, then for the parents" {
     let parents = parents_of([("PROJ-2", "PROJ-10"), ("PROJ-1", "PROJ-20"), ("PROJ-3", "PROJ-10"), ("PROJ-10", "PROJ-30")])
-    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake(["PROJ-4"], parents, NOBODY) } {
+    provide { std.sys.MemFs, Blank, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake(["PROJ-4"], parents, NOBODY) } {
         prepare_for(["PROJ-3", "PROJ-2", "PROJ-4", "PROJ-1", "PROJ-2"])?
         assert sync_tickets(.NewOnly)? == Tally { synced: 5, missing: 1 }
         // Only one level up: PROJ-30 stays unknown.
@@ -95,7 +95,7 @@ test "sync asks for each ticket once in key order, then for the parents" {
 }
 
 test "a second run skips only the tickets known to be missing" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake(["PROJ-4"], Map.new(), NOBODY) } {
+    provide { std.sys.MemFs, Blank, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake(["PROJ-4"], Map.new(), NOBODY) } {
         prepare_for(["PROJ-1", "PROJ-4"])?
         assert sync_tickets(.NewOnly)? == Tally { synced: 1, missing: 1 }
         assert asked() == "PROJ-1 PROJ-4"
@@ -108,7 +108,7 @@ test "a second run skips only the tickets known to be missing" {
 
 test "a stored parent is asked for again only when everything is" {
     let parents = parents_of([("PROJ-1", "PROJ-10"), ("PROJ-2", "PROJ-1")])
-    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake([], parents, NOBODY) } {
+    provide { std.sys.MemFs, Blank, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake([], parents, NOBODY) } {
         prepare_for(["PROJ-1", "PROJ-2"])?
         leave_missing("PROJ-10")?
         assert sync_tickets(.NewOnly)? == Tally { synced: 2, missing: 0 }
@@ -123,7 +123,7 @@ test "a stored parent is asked for again only when everything is" {
 }
 
 test "a ticket that moved is stored under its new key" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake([], Map.new(), NOBODY) } {
+    provide { std.sys.MemFs, Blank, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake([], Map.new(), NOBODY) } {
         prepare_for(["PROJ-90"])?
         assert sync_tickets(.NewOnly)? == Tally { synced: 1, missing: 0 }
         assert cached()? == ["OPS-90 Summary of PROJ-90"]
@@ -131,7 +131,7 @@ test "a ticket that moved is stored under its new key" {
 }
 
 test "events for no ticket ask nothing" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake([], Map.new(), NOBODY) } {
+    provide { std.sys.MemFs, Blank, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake([], Map.new(), NOBODY) } {
         prepare_for([])?
         store("git", [commit("a", "x")?, commit("b", "undecided")?])?
         decide(id_of("git:a")?, .Other)?
@@ -142,7 +142,7 @@ test "events for no ticket ask nothing" {
 }
 
 test "a ticket that isn't found any more keeps what is stored, and is asked for again" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Test, NoteProgress } {
+    provide { std.sys.MemFs, Blank, std.sys.Clock.Test, NoteProgress } {
         prepare_for(["PROJ-1", "PROJ-2"])?
         let parents = parents_of([("PROJ-1", "PROJ-10")])
         provide { worklog.core.Tracker.Fake(["PROJ-2"], parents, NOBODY) } {
@@ -168,7 +168,7 @@ test "a ticket that isn't found any more keeps what is stored, and is asked for 
 
 test "the stored parent of a ticket that isn't found any more is asked for again" {
     let parents = parents_of([("PROJ-1", "PROJ-10"), ("PROJ-2", "PROJ-20"), ("PROJ-10", "PROJ-30")])
-    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress } {
+    provide { std.sys.MemFs, Blank, std.sys.Clock.Fixed, NoteProgress } {
         prepare_for(["PROJ-1", "PROJ-2"])?
         provide { worklog.core.Tracker.Fake([], parents, NOBODY) } {
             assert sync_tickets(.NewOnly)? == Tally { synced: 4 }
@@ -185,7 +185,7 @@ test "the stored parent of a ticket that isn't found any more is asked for again
 }
 
 test "the login is checked once, and nothing is asked or stored when it is refused" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress } {
+    provide { std.sys.MemFs, Blank, std.sys.Clock.Fixed, NoteProgress } {
         prepare_for(["PROJ-1", "PROJ-2"])?
         provide { worklog.core.Tracker.Fake([], Map.new(), LOGIN) } {
             assert (try sync_tickets(.All)).err() == .Some(.Tracker { message: "wrong login" })
@@ -201,7 +201,7 @@ test "the login is checked once, and nothing is asked or stored when it is refus
 
 test "only keys of tickets are asked for" {
     let parents = parents_of([("PROJ-1", "../admin"), ("PROJ-2", "proj-10")])
-    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake([], parents, NOBODY) } {
+    provide { std.sys.MemFs, Blank, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake([], parents, NOBODY) } {
         prepare_for(["PROJ-1", "PROJ-2", "PLAIN", "PROJ-3/X"])?
         assert sync_tickets(.All)? == Tally { synced: 2, missing: 0 }
         assert asked() == "PROJ-1 PROJ-2"
@@ -210,7 +210,7 @@ test "only keys of tickets are asked for" {
 
 test "the first failure stops the run and keeps what was saved" {
     let parents = parents_of([("PROJ-1", "PROJ-10"), ("PROJ-2", "PROJ-20")])
-    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress } {
+    provide { std.sys.MemFs, Blank, std.sys.Clock.Fixed, NoteProgress } {
         prepare_for(["PROJ-1", "PROJ-2", "PROJ-3"])?
         provide { worklog.core.Tracker.Fake([], parents, "PROJ-2") } {
             assert (try sync_tickets(.NewOnly)).err() == .Some(.Tracker { message: "no answer for PROJ-2" })
@@ -227,7 +227,7 @@ test "the first failure stops the run and keeps what was saved" {
 }
 
 test "a database that can't be used is a fault of the store" {
-    provide { std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake([], Map.new(), NOBODY) } {
+    provide { std.sys.MemFs, Blank, std.sys.Clock.Fixed, NoteProgress, worklog.core.Tracker.Fake([], Map.new(), NOBODY) } {
         assert (try sync_tickets(.All)).err() is .Some(.Store(_))
         assert asked() == ""
     }

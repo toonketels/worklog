@@ -44,7 +44,7 @@ priv fn literals(table: str, columns: [str]) -> Vec<str> needs { sql.Db } fails 
 }
 
 test "Keep ignores an event that is already stored" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         save("git", commit("abc", "alpha")?, .Keep)?
         save("git", worklog.core.RawEvent { detail: "other", ..commit("abc", "proj_1")? }, .Keep)?
@@ -60,7 +60,7 @@ test "Keep ignores an event that is already stored" {
 }
 
 test "RefreshPlacement takes the newer repo and context, but never forgets a branch" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         let steps: Vec<(str, Vec<(str, str)>, str, Vec<(str, str)>)> = [
             ("alpha-proj_1", [], "alpha-proj_1", []),
@@ -87,7 +87,7 @@ test "RefreshPlacement takes the newer repo and context, but never forgets a bra
 }
 
 test "RefreshPlacement fills in a missing repo, and never removes one" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         let bare = worklog.core.RawEvent { repo: .None, ..commit("abc", "")? }
         save("git", bare, .RefreshPlacement)?
@@ -99,7 +99,7 @@ test "RefreshPlacement fills in a missing repo, and never removes one" {
 }
 
 test "events saved together are saved in order, and each is reported" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         let events: Vec<worklog.core.RawEvent> = [commit("a", "one")?, commit("b", "one")?, commit("a", "two")?]
         let heard: Vec<u64> = []
@@ -110,7 +110,7 @@ test "events saved together are saved in order, and each is reported" {
 }
 
 test "RefreshDetail updates context and detail, and nothing else" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         let first = worklog.core.RawEvent {
             kind: "prompt"
@@ -143,7 +143,7 @@ test "RefreshDetail updates context and detail, and nothing else" {
 }
 
 test "events are ordered by time, source and key" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         let late = worklog.core.RawEvent { at: instant("2026-07-01T10:00:00.001Z")?, ..commit("a", "alpha")? }
         save("claude", late, .Keep)?
@@ -155,7 +155,7 @@ test "events are ordered by time, source and key" {
 }
 
 test "events are written as text with NULL for what is missing" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         let columns = ["natural_key", "ts", "source", "repo", "kind", "detail", "context"]
         let empty = worklog.core.RawEvent { repo: .None, detail: "", ..commit("a", "")? }
@@ -175,7 +175,7 @@ test "events are written as text with NULL for what is missing" {
 }
 
 test "an automatic row is the current attribution" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         let at = instant("2026-07-01T10:00:00Z")?
         for (id, confidence) in [("a", worklog.core.Confidence.High), ("b", .Med), ("c", .Low)] {
@@ -199,7 +199,7 @@ test "an automatic row is the current attribution" {
 }
 
 test "an automatic row replaces the previous one, and delete_auto removes them all" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         let event_id = saved("a")?
         let first = worklog.core.AutoRow { event_id, ticket: "PROJ-1", reason: "mentions", confidence: .Med }
@@ -217,7 +217,7 @@ test "an automatic row replaces the previous one, and delete_auto removes them a
 }
 
 test "a decision wins over an automatic row, also when it says no ticket" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         let at = instant("2026-07-01T10:00:00Z")?
         let event_id = saved("a")?
@@ -236,7 +236,7 @@ test "a decision wins over an automatic row, also when it says no ticket" {
 }
 
 test "the last decision counts and the earlier ones are kept" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         let at = instant("2026-07-01T10:00:00Z")?
         let event_id = saved("a")?
@@ -260,7 +260,7 @@ priv fn clear(event_id: i64) needs { sql.Db } fails { sql.Error } {
 }
 
 test "clearing a decision falls back to the automatic row, or to nothing" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         let at = instant("2026-07-01T10:00:00Z")?
         let a = saved("a")?
@@ -310,7 +310,7 @@ test "the current attributions are those of the view" {
         "8|OPS-9|again|manual|high",
         "9|OPS-2|last|manual|high",
     ]
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         sql.exec_script(MIXED)?
         let rows: Vec<str> = []
@@ -329,7 +329,7 @@ test "the current attributions are those of the view" {
 }
 
 test "many decisions can be read" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         let at = instant("2026-07-01T10:00:00Z")?
         // A join of the two tables would compare more than 25 million pairs of rows, where Blood 0.0.19 gave up.
@@ -344,7 +344,7 @@ test "many decisions can be read" {
 }
 
 test "more events can be read than Blood's SQLite can sort" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         // 135 MB in few rows, which is quick to write.
         let long = std.text.repeat("x", 1_000_000)
@@ -358,7 +358,7 @@ test "more events can be read than Blood's SQLite can sort" {
 }
 
 test "a failed transaction writes nothing" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         let at = instant("2026-07-01T10:00:00Z")?
         let event_id = saved("a")?
@@ -389,7 +389,7 @@ priv fn replace(rows: Vec<worklog.core.Interval>) needs { sql.Db } fails { sql.E
 }
 
 test "intervals are replaced as a whole and read by day, both ends included" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         replace([
             interval(day, 1, .Unresolved)? for day in ["2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04"]
@@ -404,7 +404,7 @@ test "intervals are replaced as a whole and read by day, both ends included" {
 }
 
 test "intervals are ordered by day, block and start, as text" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         let base = interval("2026-05-04", 1, .Unresolved)?
         let later = worklog.core.Interval { start: instant("2026-05-04T10:05:00Z")?, event_id: 2, ..base.clone() }
@@ -418,7 +418,7 @@ test "intervals are ordered by day, block and start, as text" {
 }
 
 test "every verdict survives a save and load" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         let verdicts: Vec<worklog.core.Verdict> = [.Unresolved]
         for work in [worklog.core.Work.Ticket("PROJ-1"), .Other] {
@@ -435,7 +435,7 @@ test "every verdict survives a save and load" {
 }
 
 test "verdicts are written in their columns" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         replace([
             interval("2026-05-04", 5, .Resolved { work: .Ticket("PROJ-1"), basis: .Auto(.Med), anchor: 5 })?,
@@ -454,7 +454,7 @@ test "verdicts are written in their columns" {
 }
 
 test "an interval that fits no verdict is an error" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         let day = worklog.core.Day.parse("2026-05-04")?
         // ticket, status, method, confidence, event_id, anchor_event_id
@@ -490,7 +490,7 @@ test "an interval that fits no verdict is an error" {
 }
 
 test "saving a ticket again overwrites it" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         let bare = worklog.core.Ticket {
             key: "PROJ-1"
@@ -529,7 +529,7 @@ priv fn labels() -> Vec<str> needs { sql.Db } fails { sql.Error } {
 }
 
 test "a ticket has one value for each label key" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         assert labels()? == []
         sql.tx_write { mut tx =>
@@ -543,7 +543,7 @@ test "a ticket has one value for each label key" {
 }
 
 test "a label is removed by key, or only when it has the given value" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         sql.tx_write { mut tx =>
             set_label(tx, "PROJ-1", "colour", "green")?
@@ -561,7 +561,7 @@ test "a label is removed by key, or only when it has the given value" {
 }
 
 test "label keys are distinct and sorted" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         sql.tx_write { mut tx =>
             set_label(tx, "PROJ-2", "shape", "round")?
@@ -573,7 +573,7 @@ test "label keys are distinct and sorted" {
 }
 
 test "a database filled earlier is read as it is" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         for migration in MIGRATIONS { sql.exec_script(migration.script)? }
         sql.exec_script("PRAGMA user_version = 3")?
         sql.exec_script("""
@@ -622,7 +622,7 @@ test "a database filled earlier is read as it is" {
 }
 
 test "events outside the years 1970 to 2199 are left out when they are read, and stay" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         let times = [
             "1969-12-31T23:59:59.999Z", "1970-01-01T00:00:00.000Z", "2199-12-31T23:59:59.999Z", "2200-01-01T00:00:00.000Z",
@@ -642,7 +642,7 @@ test "events outside the years 1970 to 2199 are left out when they are read, and
 }
 
 test "text that is not a time or a known word is an error" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { Blank } {
         migrate()?
         sql.exec_script("INSERT INTO events VALUES (1, 'git:a', '2026-05-04T09:10:00.000Z', 'git', NULL, 'commit', '', NULL)")?
         sql.exec_script("INSERT INTO auto_attributions VALUES (1, 'PROJ-1', 'mentions', 'sure', '2026-05-04T09:10:00.000Z')")?

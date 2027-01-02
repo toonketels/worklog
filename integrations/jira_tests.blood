@@ -318,7 +318,7 @@ needs { std.sys.Net, std.sys.Clock } {
 test "the real client doesn't follow a redirect either" {
     provide {
         std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
-        std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup
+        std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup, tls.Disabled,
     } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
         defer std.sys.Net.close_quiet(move listener)

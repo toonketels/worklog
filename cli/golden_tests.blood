@@ -40,7 +40,7 @@ priv fn csv(view: worklog.core.View) -> str needs { sql.Db } fails { sql.Error, 
 test "from git, prompts and shell history to hours per ticket" {
     provide { std.sys.SystemEnv } {
         let path = std.sys.Env.var("PATH") ?? ""
-        provide { std.sys.SystemFs, std.sys.SystemProcess, AdaGit(move path), std.sys.Clock.Fixed, worklog.core.Progress.Null, sql.sqlite.Memory } {
+        provide { std.sys.SystemFs, std.sys.SystemProcess, AdaGit(move path), std.sys.Clock.Fixed, worklog.core.Progress.Null, Blank } {
             let t = std.r#test.TempDir.with_prefix("golden")?
             defer std.r#test.TempDir.close_quiet(move t)
 

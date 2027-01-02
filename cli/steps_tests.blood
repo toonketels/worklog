@@ -1,5 +1,8 @@
 namespace worklog.cli
 
+/// An empty database in memory. The test picks the clock.
+priv layer Blank = { std.sys.Random.Fixed, sql.sqlite.Memory }
+
 /// Sources with these events, keyed by source name. The one called `failing` can't be read. Each scan is
 /// noted in the file `/log`.
 priv layer worklog.core.Sources.Fake(infos: Vec<worklog.core.Sources.Info>, events: Map<str, Vec<worklog.core.RawEvent>>, failing: str): worklog.core.Sources
@@ -186,7 +189,7 @@ test "ingest saves every enabled source and returns what each scan found" {
         ("claude", [commit("a", "x")?]),
         ("zsh", [commit("a", "x")?]),
     ])
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, NoteProgress, worklog.core.Sources.Fake([info("git"), off("claude"), info("zsh")], events, NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Blank, NoteProgress, worklog.core.Sources.Fake([info("git"), off("claude"), info("zsh")], events, NOBODY) } {
         prepare()?
         let expected = counts([("git", 2), ("zsh", 1)])
         assert run_ingest(settings()?, .None, day("2026-05-01")?)? == expected
@@ -208,7 +211,7 @@ test "events outside the years 1970 to 2199 are left out of every source" {
         "2262-04-11T23:47:16Z",
     ]
     let events = [commit_at("$i", times[i], "alpha", "x")? for i in 0..times.len()]
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, NoteProgress, worklog.core.Sources.Fake(infos(), history([("git", events.clone()), ("zsh", events)]), NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Blank, NoteProgress, worklog.core.Sources.Fake(infos(), history([("git", events.clone()), ("zsh", events)]), NOBODY) } {
         prepare()?
         assert run_ingest(settings()?, .None, day("1969-01-01")?)? == counts([("git", 2), ("claude", 0), ("zsh", 2)])
         assert [e.natural_key.clone() for e in worklog.store.all_events()?] == ["git:1", "zsh:1", "git:2", "zsh:2"]
@@ -218,7 +221,7 @@ test "events outside the years 1970 to 2199 are left out of every source" {
 
 test "ingest can take one source" {
     let events = history([("git", [commit("a", "x")?]), ("zsh", [commit("b", "x")?])])
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, NoteProgress, worklog.core.Sources.Fake([info("git"), off("claude"), info("zsh")], events, NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Blank, NoteProgress, worklog.core.Sources.Fake([info("git"), off("claude"), info("zsh")], events, NOBODY) } {
         prepare()?
         assert run_ingest(settings()?, .Some("zsh"), day("2026-05-01")?)? == counts([("zsh", 1)])
         assert noted("/log") == "zsh scanned from 2026-05-01\nsaving 0/1\nsaving 1/1\nsaving finished\n"
@@ -232,7 +235,7 @@ test "ingest can take one source" {
 
 test "ingest checks the settings before it scans" {
     let git = "[sources.git]\nroots = [\"/code\"]\nauthor = \"<your-name>\""
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, NoteProgress, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Blank, NoteProgress, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
         prepare()?
         let c = settings_in("Etc/UTC", git)?
         assert (try run_ingest(c, .None, day("2026-05-01")?)).err() == .Some(Fault.Config(Config.Error {
@@ -248,7 +251,7 @@ test "ingest checks the settings before it scans" {
 
 test "a source that fails leaves the database as it was" {
     let events = history([("git", [commit("a", "x")?]), ("zsh", [commit("b", "x")?])])
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Fixed, NoteProgress, worklog.core.Sources.Fake(infos(), events, "claude") } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, Blank, std.sys.Clock.Fixed, NoteProgress, worklog.core.Sources.Fake(infos(), events, "claude") } {
         prepare()?
         store("git", [commit("old", "x")?])?
         let before = dump()?
@@ -261,7 +264,7 @@ test "a source that fails leaves the database as it was" {
 
 test "a failed save leaves nothing behind and ends its progress" {
     let events = history([("git", [commit("a", "x")?]), ("zsh", [commit("b", "x")?])])
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, NoteProgress, worklog.core.Sources.Fake(infos(), events, NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Blank, NoteProgress, worklog.core.Sources.Fake(infos(), events, NOBODY) } {
         prepare()?
         sql.exec_script("CREATE UNIQUE INDEX one_kind ON events(kind)")?
         assert (try run_ingest(settings()?, .None, day("2026-05-01")?)) is .Err(.Store(.Db(_)))
@@ -278,7 +281,7 @@ test "a busy database is told apart from other failures" {
 test "reading a commit again corrects its repo" {
     let wrong = commit_at("a", "2026-07-01T10:00:00Z", "PROJ-9-alpha", "x")?
     let right = commit_at("a", "2026-07-01T10:00:00Z", "alpha", "x")?
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, NoteProgress, worklog.core.Sources.Fake(infos(), history([("git", [right])]), NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Clock.Fixed, Blank, NoteProgress, worklog.core.Sources.Fake(infos(), history([("git", [right])]), NOBODY) } {
         prepare()?
         store("git", [wrong])?
         assert run_ingest(settings()?, .Some("git"), day("2026-05-01")?)? == counts([("git", 1)])
@@ -288,7 +291,7 @@ test "reading a commit again corrects its repo" {
 
 test "a command run twice in one second is two events" {
     let zsh = worklog.integrations.ZshConfig { history: "/history" }
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, sql.sqlite.Memory, worklog.core.Progress.Null, std.tasks.Tasks.Deterministic, worklog.core.Sources.BuiltIn(.None, .None, .Some(zsh)) } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Blank, worklog.core.Progress.Null, std.tasks.Tasks.Deterministic, worklog.core.Sources.BuiltIn(.None, .None, .Some(zsh)) } {
         prepare()?
         std.sys.write_text("/history", ": 1780000000:0;x\n: 1780000000:0;x\n")?
         for _ in 0..2 {
@@ -301,7 +304,7 @@ test "a command run twice in one second is two events" {
 test "missing paths of enabled sources are named, and don't stop the others" {
     let zsh = worklog.integrations.ZshConfig { history: "/history" }
     let git = worklog.integrations.GitConfig { roots: ["/none", "/code", "/history/x"], author: "Ada", max_depth: 3 }
-    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, sql.sqlite.Memory, worklog.core.Progress.Null, std.tasks.Tasks.Deterministic, worklog.core.Sources.BuiltIn(.Some(git), .None, .Some(zsh)) } {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Fixed, Blank, worklog.core.Progress.Null, std.tasks.Tasks.Deterministic, worklog.core.Sources.BuiltIn(.Some(git), .None, .Some(zsh)) } {
         prepare()?
         std.sys.Fs.make_dir_all("/code")?
         std.sys.write_text("/history", ": 1780000000:0;x\n")?
@@ -319,7 +322,7 @@ test "a path that can't be read is not missing" {
 }
 
 test "an undecided event gets the only ticket of its repo and day" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Test, NoteProgress, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, Blank, std.sys.Clock.Test, NoteProgress, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
         prepare()?
         store("git", [
             commit("a", "PROJ-9: x")?,
@@ -346,7 +349,7 @@ test "an undecided event gets the only ticket of its repo and day" {
 }
 
 test "days are those of the configured time zone" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.SystemFs, sql.sqlite.Memory, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.SystemFs, Blank, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
         worklog.store.migrate()?
         // The same day in UTC, and two days in Tokyo.
         store("git", [
@@ -359,7 +362,7 @@ test "days are those of the configured time zone" {
 }
 
 test "two tickets in a repo on a day leave an undecided event alone" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, Blank, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
         prepare()?
         store("git", [commit("a", "PROJ-1: x")?, commit("b", "PROJ-2: y")?, commit("c", "plain")?])?
         assert run_attribute(settings()?, .NewOnly)? == 2
@@ -368,7 +371,7 @@ test "two tickets in a repo on a day leave an undecided event alone" {
 }
 
 test "a guess doesn't lead to another guess" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, Blank, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
         prepare()?
         store("git", [commit("a", "plain")?, commit("b", "plain")?])?
         leave_auto(worklog.core.AutoRow { event_id: id_of("git:a")?, ticket: "PROJ-5", reason: "repo-day", confidence: .Low })?
@@ -378,7 +381,7 @@ test "a guess doesn't lead to another guess" {
 }
 
 test "a decision by hand counts for the rest of the day, not the row it replaces" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, Blank, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
         prepare()?
         store("git", [commit("a", "PROJ-1: x")?, commit("b", "plain")?])?
         assert run_attribute(settings()?, .NewOnly)? == 2
@@ -389,7 +392,7 @@ test "a decision by hand counts for the rest of the day, not the row it replaces
 }
 
 test "time that is not for a ticket doesn't change the ticket of the day" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, Blank, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
         prepare()?
         store("git", [commit("a", "PROJ-1: x")?, commit("b", "plain")?, commit("c", "plain")?])?
         decide(id_of("git:b")?, .Other)?
@@ -404,7 +407,7 @@ test "time that is not for a ticket doesn't change the ticket of the day" {
 
 test "an event whose decision was taken back gets an automatic row again" {
     for scope in [worklog.core.Scope.NewOnly, worklog.core.Scope.All] {
-        provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
+        provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, Blank, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
             prepare()?
             store("git", [commit("a", "PROJ-1: x")?])?
             let id = id_of("git:a")?
@@ -419,7 +422,7 @@ test "an event whose decision was taken back gets an automatic row again" {
 }
 
 test "attributing everything removes rows whose rule no longer applies, and no decisions" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, Blank, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
         prepare()?
         store("git", [commit("a", "plain")?, commit_at("b", "2026-07-02T10:00:00Z", "my-app", "PROJ-1: y")?])?
         leave_auto(worklog.core.AutoRow { event_id: id_of("git:a")?, ticket: "PROJ-8", reason: "commit-prefix", confidence: .High })?
@@ -434,7 +437,7 @@ test "attributing everything removes rows whose rule no longer applies, and no d
 }
 
 test "events of a source that is switched off keep their rules" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake([off("git")], Map.new(), NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, Blank, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake([off("git")], Map.new(), NOBODY) } {
         prepare()?
         store("git", [commit("a", "PROJ-1: x")?])?
         assert run_attribute(settings()?, .All)? == 1
@@ -442,7 +445,7 @@ test "events of a source that is switched off keep their rules" {
 }
 
 test "one run gives all its rows the same time" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, Blank, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
         prepare()?
         store("git", [commit("a", "PROJ-1: x")?, commit("b", "plain")?])?
         std.sys.Clock.Test.advance(std.time.millis(5000))
@@ -453,7 +456,7 @@ test "one run gives all its rows the same time" {
 }
 
 test "a failed attribution keeps the rows from before" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Test, NoteProgress, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, Blank, std.sys.Clock.Test, NoteProgress, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
         prepare()?
         store("git", [commit("a", "PROJ-1: x")?, commit("b", "plain")?])?
         assert run_attribute(settings()?, .NewOnly)? == 2
@@ -526,10 +529,10 @@ test "ingesting a history twice is the same as once" {
         verify.property(seed: 13, trials: 40) { mut t =>
             let events = random_history(mut t)
             let one: Option<Vec<str>> = try {
-                provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, sql.sqlite.Memory, worklog.core.Sources.Fake(infos(), events.clone(), NOBODY) } { stored_after(.Ingest)? }
+                provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, Blank, worklog.core.Sources.Fake(infos(), events.clone(), NOBODY) } { stored_after(.Ingest)? }
             }
             let other: Option<Vec<str>> = try {
-                provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, sql.sqlite.Memory, worklog.core.Sources.Fake(infos(), events, NOBODY) } { stored_after(.IngestTwice)? }
+                provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, Blank, worklog.core.Sources.Fake(infos(), events, NOBODY) } { stored_after(.IngestTwice)? }
             }
             one.is_some() && one == other
         }
@@ -541,10 +544,10 @@ test "an update is an ingest and an attribution of new events" {
         verify.property(seed: 14, trials: 40) { mut t =>
             let events = random_history(mut t)
             let one: Option<Vec<str>> = try {
-                provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, sql.sqlite.Memory, worklog.core.Sources.Fake(infos(), events.clone(), NOBODY) } { stored_after(.IngestThenAttribute)? }
+                provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, Blank, worklog.core.Sources.Fake(infos(), events.clone(), NOBODY) } { stored_after(.IngestThenAttribute)? }
             }
             let other: Option<Vec<str>> = try {
-                provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, sql.sqlite.Memory, worklog.core.Sources.Fake(infos(), events, NOBODY) } { stored_after(.Update)? }
+                provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, Blank, worklog.core.Sources.Fake(infos(), events, NOBODY) } { stored_after(.Update)? }
             }
             one.is_some() && one == other
         }
@@ -557,7 +560,7 @@ test "a second update changes nothing" {
         ("claude", [commit("s", "plain")?]),
         ("zsh", [commit("z", "x")?]),
     ])
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Test, NoteProgress, worklog.core.Sources.Fake(infos(), events, NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, Blank, std.sys.Clock.Test, NoteProgress, worklog.core.Sources.Fake(infos(), events, NOBODY) } {
         prepare()?
         let scanned = counts([("git", 2), ("claude", 1), ("zsh", 1)])
         assert run_update(settings()?, day("2026-05-01")?)? == (scanned.clone(), 3)
@@ -572,7 +575,7 @@ priv fn intervals_of_year() -> Vec<worklog.core.Interval> needs { sql.Db } fails
 }
 
 test "compute stores the intervals of all events" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Test, NoteProgress, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, Blank, std.sys.Clock.Test, NoteProgress, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
         prepare()?
         store("git", [
             commit("a", "PROJ-1: x")?,
@@ -593,7 +596,7 @@ test "compute stores the intervals of all events" {
 }
 
 test "compute uses the gap and the pad of the config" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, worklog.core.Progress.Null } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Blank, worklog.core.Progress.Null } {
         prepare()?
         store("git", [commit("a", "x")?, commit_at("b", "2026-07-01T10:30:00Z", "alpha", "x")?])?
         assert run_compute(settings_in("Etc/UTC", "gap_minutes = 20\npad_minutes = 5")?)? == 2
@@ -602,7 +605,7 @@ test "compute uses the gap and the pad of the config" {
 }
 
 test "compute follows a decision by hand" {
-    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, sql.sqlite.Memory, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
+    provide { std.tasks.Tasks.Deterministic, std.sys.MemFs, Blank, std.sys.Clock.Test, worklog.core.Progress.Null, worklog.core.Sources.Fake(infos(), Map.new(), NOBODY) } {
         prepare()?
         store("git", [commit("a", "PROJ-1: x")?])?
         assert run_attribute(settings()?, .NewOnly)? == 1
@@ -615,7 +618,7 @@ test "compute follows a decision by hand" {
 }
 
 test "a failed compute keeps the intervals from before" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, sql.sqlite.Memory, NoteProgress } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Blank, NoteProgress } {
         prepare()?
         store("git", [commit("a", "x")?])?
         assert run_compute(settings()?)? == 1
@@ -630,7 +633,7 @@ test "a failed compute keeps the intervals from before" {
 
 test "the steps work on a database file" {
     let events = history([("git", [commit("a", "PROJ-1: x")?, commit("b", "plain")?])])
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Fixed } {
         let t = std.r#test.TempDir.with_prefix("steps")?
         defer std.r#test.TempDir.close_quiet(move t)
         // With readers, a read outside the transaction would miss what the transaction wrote.
